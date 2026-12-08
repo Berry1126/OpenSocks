@@ -7,11 +7,25 @@ archive="$dir/opensocks.gz"
 default_feed="@FEED_BASE@"
 default_feed_key_fp="@FEED_KEY_FP@"
 feed="$(uci -q get opensocks.settings.feed_url)"
-[ -n "$feed" ] || feed="$default_feed"
+if [ -z "$feed" ]; then
+	case "$default_feed" in
+		''|@*@) ;;
+		*) feed="$default_feed" ;;
+	esac
+fi
 feed="${feed%/}"
 feed_key="$(uci -q get opensocks.settings.feed_key)"
-if [ -z "$feed_key" ] && [ -n "$default_feed_key_fp" ] && [ "$default_feed_key_fp" != "@FEED_KEY_FP@" ]; then
-	feed_key="/etc/opkg/keys/$default_feed_key_fp"
+if [ -z "$feed_key" ]; then
+	case "$default_feed_key_fp" in
+		''|@*@) ;;
+		*)
+			if [ -s "/etc/opensocks/keys/$default_feed_key_fp" ]; then
+				feed_key="/etc/opensocks/keys/$default_feed_key_fp"
+			else
+				feed_key="/etc/opkg/keys/$default_feed_key_fp"
+			fi
+			;;
+	esac
 fi
 
 read_elf_endian_byte() {

@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=opensocks
-PKG_VERSION:=0.2.15
+PKG_VERSION:=0.2.16
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=OpenSocks Developers
@@ -35,8 +35,9 @@ endef
 
 define Package/opensocks/install
 	$(call GoPackage/Pack/Default,$(1))
-	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/init.d/opensocks $(1)/etc/init.d/opensocks
+	$(INSTALL_BIN) ./files/etc/uci-defaults/99-opensocks-enable $(1)/etc/uci-defaults/99-opensocks-enable
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_DATA) ./files/etc/config/opensocks $(1)/etc/config/opensocks
 	$(INSTALL_DIR) $(1)/etc/opensocks

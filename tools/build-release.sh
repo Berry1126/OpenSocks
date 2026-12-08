@@ -126,7 +126,7 @@ while IFS= read -r target; do
 		daemon_control="$WORK/daemon-control-$ipk_arch"
 		daemon_data="$WORK/daemon-data-$ipk_arch"
 		rm -rf "$daemon_control" "$daemon_data"
-		mkdir -p "$daemon_control" "$daemon_data/etc/init.d" "$daemon_data/etc/config" \
+		mkdir -p "$daemon_control" "$daemon_data/etc/init.d" "$daemon_data/etc/uci-defaults" "$daemon_data/etc/config" \
 			"$daemon_data/etc/opensocks" "$daemon_data/usr/lib/opensocks"
 		cat > "$daemon_control/control" <<EOF
 Package: opensocks
@@ -154,8 +154,9 @@ exit 0
 EOF
 		chmod 0755 "$daemon_control/postinst" "$daemon_control/prerm"
 		cp "$ROOT/openwrt/opensocks/files/etc/init.d/opensocks" "$daemon_data/etc/init.d/opensocks"
+		cp "$ROOT/openwrt/opensocks/files/etc/uci-defaults/99-opensocks-enable" "$daemon_data/etc/uci-defaults/99-opensocks-enable"
 		cp "$ROOT/openwrt/opensocks/files/etc/config/opensocks" "$daemon_data/etc/config/opensocks"
-		chmod 0755 "$daemon_data/etc/init.d/opensocks"
+		chmod 0755 "$daemon_data/etc/init.d/opensocks" "$daemon_data/etc/uci-defaults/99-opensocks-enable"
 		cp "$OUT/$gz_name" "$daemon_data/usr/lib/opensocks/opensocks.gz"
 		build_ipk opensocks "$ipk_arch" "$daemon_control" "$daemon_data"
 	done
@@ -221,7 +222,7 @@ done < "$WORK/suffixes"
 
 minimal_control="$WORK/minimal-control"
 minimal_data="$WORK/minimal-data"
-mkdir -p "$minimal_control" "$minimal_data/etc/init.d" "$minimal_data/etc/config" \
+mkdir -p "$minimal_control" "$minimal_data/etc/init.d" "$minimal_data/etc/uci-defaults" "$minimal_data/etc/config" \
 	"$minimal_data/etc/opensocks" "$minimal_data/usr/lib/opensocks"
 cat > "$minimal_control/control" <<EOF
 Package: opensocks-minimal
@@ -289,10 +290,54 @@ uci commit opensocks
 exit 0
 EOF
 cp "$ROOT/openwrt/opensocks-minimal/files/etc/init.d/opensocks" "$minimal_data/etc/init.d/opensocks"
+cat > "$minimal_data/etc/uci-defaults/99-opensocks-enable" <<EOF
+#!/bin/sh
+detect_suffix() {
+	case "\$(uname -m)" in
+		mipsel) printf '%s\n' mipsle ;;
+		mips)
+			if command -v hexdump >/dev/null 2>&1; then
+				elf_data="\$(hexdump -s 5 -n 1 -e '1/1 "%u"' /bin/busybox 2>/dev/null | tr -d ' \n')"
+			elif command -v od >/dev/null 2>&1; then
+				elf_data="\$(od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' \n')"
+			else
+				return 1
+			fi
+			case "\$elf_data" in
+				1) printf '%s\n' mipsle ;;
+				2) printf '%s\n' mips ;;
+				*) return 1 ;;
+			esac
+			;;
+		mips64el) printf '%s\n' mips64le ;;
+		mips64) printf '%s\n' mips64 ;;
+		aarch64|arm64) printf '%s\n' arm64 ;;
+		armv7l|arm) printf '%s\n' arm ;;
+		armv6l) printf '%s\n' arm6 ;;
+		x86_64|amd64) printf '%s\n' amd64 ;;
+		i386|i486|i586|i686) printf '%s\n' 386 ;;
+		*) return 1 ;;
+	esac
+}
+
+_suffix="\$(detect_suffix 2>/dev/null || true)"
+_sha=''
+_url=''
+case "\${_suffix}" in${arch_postinst_case}
+esac
+if [ -n "\${_sha}" ] && [ -n "\${_url}" ]; then
+	uci set opensocks.settings.binary_url="\${_url}"
+	uci set opensocks.settings.binary_sha256="\${_sha}"
+	uci commit opensocks
+fi
+/etc/init.d/opensocks enable
+exit 0
+EOF
 if [ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] && [ -n "$key_fingerprint" ]; then
-	mkdir -p "$minimal_data/etc/opkg/keys"
+	mkdir -p "$minimal_data/etc/opkg/keys" "$minimal_data/etc/opensocks/keys"
 	cp "$PUBLIC_KEY" "$minimal_data/etc/opkg/keys/$key_fingerprint"
-	chmod 0644 "$minimal_data/etc/opkg/keys/$key_fingerprint"
+	cp "$PUBLIC_KEY" "$minimal_data/etc/opensocks/keys/$key_fingerprint"
+	chmod 0644 "$minimal_data/etc/opkg/keys/$key_fingerprint" "$minimal_data/etc/opensocks/keys/$key_fingerprint"
 fi
 sed \
 	-e "s|@FEED_BASE@|$FEED_BASE|g" \
@@ -304,7 +349,7 @@ sed \
 	-e "s|@BINARY_SHA256@|$default_sha|g" \
 	-e "s|@BINARY_NAME@|$default_gz|g" \
 	"$ROOT/openwrt/opensocks-minimal/files/etc/config/opensocks" > "$minimal_data/etc/config/opensocks"
-chmod 0755 "$minimal_control/postinst" "$minimal_data/etc/init.d/opensocks" "$minimal_data/usr/lib/opensocks/launcher.sh"
+chmod 0755 "$minimal_control/postinst" "$minimal_data/etc/init.d/opensocks" "$minimal_data/etc/uci-defaults/99-opensocks-enable" "$minimal_data/usr/lib/opensocks/launcher.sh"
 build_ipk opensocks-minimal all "$minimal_control" "$minimal_data"
 
 luci_control="$WORK/luci-control"

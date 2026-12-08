@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=opensocks-minimal
-PKG_VERSION:=0.2.15
+PKG_VERSION:=0.2.16
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-or-later
 
@@ -16,8 +16,9 @@ define Package/opensocks-minimal
 endef
 
 define Package/opensocks-minimal/install
-	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/config $(1)/etc/opensocks $(1)/usr/lib/opensocks
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/uci-defaults $(1)/etc/config $(1)/etc/opensocks $(1)/usr/lib/opensocks
 	$(INSTALL_BIN) ./files/etc/init.d/opensocks $(1)/etc/init.d/opensocks
+	$(INSTALL_BIN) ./files/etc/uci-defaults/99-opensocks-enable $(1)/etc/uci-defaults/99-opensocks-enable
 	$(INSTALL_DATA) ./files/etc/config/opensocks $(1)/etc/config/opensocks
 	$(INSTALL_BIN) ./files/usr/lib/opensocks/launcher.sh $(1)/usr/lib/opensocks/launcher.sh
 endef

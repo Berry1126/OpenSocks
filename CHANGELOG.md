@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.16
+
+### OpenWrt packaging & auto-update fixes
+
+- Fixed `launcher.sh` `@FEED_KEY_FP@` / `@FEED_BASE@` placeholder guard so `sed`-substituted builds resolve the bundled `usign` public key and `feed_url` properly instead of skipping signature-verified boot updates.
+- Added `/etc/uci-defaults/99-opensocks-enable` to both `opensocks` and `opensocks-minimal` so firmware-embedded (`IPKG_INSTROOT`) builds automatically enable the service and initialize architecture-matching binary settings on first boot.
+- Installed the `usign` public key (`f225461a3a90de97`) into both `/etc/opensocks/keys/` (for OpenWrt 25.12+) and `/etc/opkg/keys/` with dual-path lookup in `launcher.sh`.
+
 ## 0.2.15
 
 ### Memory & routing accuracy
