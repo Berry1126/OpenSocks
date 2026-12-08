@@ -185,14 +185,17 @@ class _PairPageState extends State<PairPage> {
       busy = true;
       error = null;
     });
+    OpenSocksApi? client;
     try {
       final u = url.text.trim(), t = token.text.trim();
-      await OpenSocksApi(u, t).get('status');
+      client = OpenSocksApi(u, t);
+      await client.get('status');
       await ConnectionStore.save(u, t);
       widget.onConnected(u, t);
     } catch (e) {
       setState(() => error = '$e'.replaceFirst('Exception: ', ''));
     } finally {
+      client?.close();
       if (mounted) setState(() => busy = false);
     }
   }
@@ -656,16 +659,17 @@ class _OverviewPageState extends State<OverviewPage> {
     }
   }
 
-  Future<void> refreshUntilSettled({required bool expectRunning}) async {
+  Future<bool> refreshUntilSettled({required bool expectRunning}) async {
     for (var attempt = 0; attempt < 20; attempt++) {
       final value = await widget.api.get('status');
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() => s = value);
       final running = value['running'] == true;
       final routed = value['routingApplied'] == true;
-      if (running == expectRunning && (!expectRunning || routed)) return;
+      if (running == expectRunning && (!expectRunning || routed)) return true;
       await Future<void>.delayed(const Duration(milliseconds: 400));
     }
+    return false;
   }
 
   Future<void> action(String p, [Map<String, dynamic>? b]) async {
@@ -693,10 +697,14 @@ class _OverviewPageState extends State<OverviewPage> {
     });
     try {
       await widget.api.post(p, b);
-      await refreshUntilSettled(expectRunning: connecting);
+      final settled = await refreshUntilSettled(expectRunning: connecting);
       if (mounted) {
-        setState(() => operation = connecting ? l.connected : l.disconnected);
-        toast(context, operation);
+        if (settled) {
+          setState(() => operation = connecting ? l.connected : l.disconnected);
+          toast(context, operation);
+        } else {
+          toast(context, l.routerTimeoutError, true);
+        }
         await Future<void>.delayed(const Duration(milliseconds: 900));
       }
     } catch (e) {
@@ -1872,6 +1880,7 @@ class _TestsPageState extends State<TestsPage> {
   String? ooklaID, cnID;
   bool busy = false;
   bool pollingProgress = false;
+  int pollFailures = 0;
   Timer? progressTimer;
   @override
   void dispose() {
@@ -1933,6 +1942,7 @@ class _TestsPageState extends State<TestsPage> {
   Future<void> run(String type) async {
     final id = type == 'ookla' ? ooklaID : cnID;
     if (id == null) return;
+    pollFailures = 0;
     setState(() => busy = true);
     try {
       await widget.api.post('speedtest/job/start', {
@@ -1946,7 +1956,10 @@ class _TestsPageState extends State<TestsPage> {
       );
       await pollProgress();
     } catch (e) {
-      if (mounted) toast(context, e, true);
+      if (mounted) {
+        setState(() => busy = false);
+        toast(context, e, true);
+      }
     }
   }
 
@@ -1954,8 +1967,12 @@ class _TestsPageState extends State<TestsPage> {
     if (pollingProgress) return;
     pollingProgress = true;
     try {
-      final x = await widget.api.get('speedtest/job/status');
+      final x = await widget.api.get(
+        'speedtest/job/status',
+        throwOnErrorField: false,
+      );
       if (!mounted) return;
+      pollFailures = 0;
       setState(() {
         progress = x;
         busy = x['running'] == true;
@@ -1966,8 +1983,15 @@ class _TestsPageState extends State<TestsPage> {
           toast(context, x['error'], true);
         }
       }
-    } catch (_) {
-      // A later serialized poll will recover transient LAN latency.
+    } catch (e) {
+      pollFailures++;
+      if (pollFailures >= 5) {
+        progressTimer?.cancel();
+        if (mounted) {
+          setState(() => busy = false);
+          toast(context, apiErrorMessage(context, e), true);
+        }
+      }
     } finally {
       pollingProgress = false;
     }

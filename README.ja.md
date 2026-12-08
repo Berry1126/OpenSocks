@@ -24,16 +24,21 @@ OpenSocksはTransocks（穿梭）の中国向け回国回線サービスをOpenW
 
 ## インストール
 
-opkgリポジトリの利用を推奨します。
+[GitHub Releases](https://github.com/Berry1126/OpenSocks/releases/latest)から IPK を直接ダウンロードしてインストールするか、GitHub Releases 上の opkg フィードを利用してインストールできます。
 
 ```sh
-wget -O /etc/opkg/keys/d24a5e234001294c https://rel.n4t.su/opkg/d24a5e234001294c
-echo 'src/gz opensocks https://rel.n4t.su/opkg' >> /etc/opkg/customfeeds.conf
+# GitHub Releases から直接インストールする場合の例（例: aarch64_cortex-a53）
 opkg update
-opkg install opensocks-minimal luci-app-opensocks
+opkg install ./opensocks_<version>_<arch>.ipk ./luci-app-opensocks_<version>_all.ipk
+# または軽量版（opensocks-minimal）+ LuCI
+opkg install ./opensocks-minimal_<version>_all.ipk ./luci-app-opensocks_<version>_all.ipk
 ```
 
-[GitHub Releases](https://github.com/NarYuki/OpenSocks/releases/latest)からIPKを直接ダウンロードしてインストールすることもできます。インストール、ログイン、機能、スマホ連携の詳しい説明:
+独自にビルドして配布パッケージを生成する場合:
+
+```sh
+./tools/build-release.sh
+```
 
 完全版パッケージは複数 CPU アーキテクチャ向けに公開されます（例: `mipsel_24kc`、`aarch64_cortex-a53`、`aarch64_cortex-a53_neon-vfpv4`）。`opensocks-minimal` は `all` のまま、`uname -m` に応じた daemon バイナリを選択します。
 
@@ -41,7 +46,7 @@ opkg install opensocks-minimal luci-app-opensocks
 - [English Wiki](https://github.com/NarYuki/OpenSocks/wiki/Home-en)
 - [中文 Wiki](https://github.com/NarYuki/OpenSocks/wiki)
 
-スマホアプリは、Android版を[最新Release](https://github.com/NarYuki/OpenSocks/releases/latest)から、iOS版を[TestFlight](https://testflight.apple.com/join/eT82PtM1)からインストールできます。
+スマホアプリは、Android版を[最新Release](https://github.com/Berry1126/OpenSocks/releases/latest)から、iOS版を[TestFlight](https://testflight.apple.com/join/eT82PtM1)からインストールできます。
 
 ## 開発時の確認
 

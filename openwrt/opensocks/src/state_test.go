@@ -2,9 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -173,5 +178,207 @@ func TestHonorOfKingsDirectBattleServers(t *testing.T) {
 		if !matched {
 			t.Fatalf("direct battle server %s is not classified", address)
 		}
+	}
+}
+
+func TestApplyTrafficSampleGuardsZeroDeltaTimeAndTracksDeltas(t *testing.T) {
+	trafficState.Lock()
+	origData := trafficState.Data
+	origUp, origDown := trafficState.UpRate, trafficState.DownRate
+	trafficState.Data = persistedTraffic{Services: map[string]*serviceTraffic{}}
+	trafficState.UpRate, trafficState.DownRate = 100, 200
+	trafficState.Unlock()
+	t.Cleanup(func() {
+		trafficState.Lock()
+		trafficState.Data = origData
+		trafficState.UpRate, trafficState.DownRate = origUp, origDown
+		trafficState.Unlock()
+	})
+
+	prev := map[string]uint64{"proxy_up": 100, "proxy_down": 200}
+	curr := map[string]uint64{"proxy_up": 150, "proxy_down": 300}
+	applyTrafficSample(curr, prev, 0)
+
+	trafficState.Lock()
+	defer trafficState.Unlock()
+	if math.IsNaN(trafficState.UpRate) || math.IsInf(trafficState.UpRate, 0) || math.IsNaN(trafficState.DownRate) || math.IsInf(trafficState.DownRate, 0) {
+		t.Fatalf("invalid rate after dt=0: up=%v down=%v", trafficState.UpRate, trafficState.DownRate)
+	}
+	if trafficState.Data.Up != 50 || trafficState.Data.Down != 100 {
+		t.Fatalf("unexpected totals: up=%d down=%d", trafficState.Data.Up, trafficState.Data.Down)
+	}
+}
+
+func TestDNSRouteExcludesSubdomains(t *testing.T) {
+	excluded := []string{"bilibili.com"}
+	if chinaRouteForDNSNamesWithExcludes([]string{"api.bilibili.com"}, excluded) {
+		t.Fatal("excluded subdomain was routed")
+	}
+	if groups := serviceGroupsForDNSNamesWithExcludes([]string{"api.bilibili.com"}, excluded); len(groups) != 0 {
+		t.Fatalf("excluded subdomain matched service groups: %v", groups)
+	}
+	if !chinaRouteForDNSNamesWithExcludes([]string{"www.qq.com"}, excluded) {
+		t.Fatal("non-excluded China domain was dropped")
+	}
+}
+
+func TestLatencyCacheKeyIncludesPort(t *testing.T) {
+	if latencyCacheKey("1.2.3.4", 443) == latencyCacheKey("1.2.3.4", 8443) {
+		t.Fatal("latency cache key collided across different ports")
+	}
+}
+
+func TestSpeedServerEndpointResolvesRelativePaths(t *testing.T) {
+	got := speedServerEndpoint("http://speed.example.com:8080/speedtest/upload.php", "latency.txt")
+	if got != "http://speed.example.com:8080/speedtest/latency.txt" {
+		t.Fatalf("endpoint = %q", got)
+	}
+	gotAlt := speedServerEndpoint("https://speed.example.com/custom/endpoint", "random4000x4000.jpg")
+	if gotAlt != "https://speed.example.com/custom/random4000x4000.jpg" {
+		t.Fatalf("endpoint = %q", gotAlt)
+	}
+}
+
+func TestMobileRoutesExcludePairingAndSetup(t *testing.T) {
+	s := newServer(newController(&settings{}))
+	localMux := s.routes(true)
+	mobileMux := s.routes(false)
+
+	req := httptest.NewRequest(http.MethodGet, "/mobile/pairing", nil)
+	recMobile := httptest.NewRecorder()
+	mobileMux.ServeHTTP(recMobile, req)
+	if recMobile.Code != http.StatusNotFound {
+		t.Fatalf("mobile /mobile/pairing status = %d, want 404", recMobile.Code)
+	}
+
+	reqSetup := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(`{"mode":"smart"}`))
+	recSetup := httptest.NewRecorder()
+	mobileMux.ServeHTTP(recSetup, reqSetup)
+	if recSetup.Code != http.StatusNotFound {
+		t.Fatalf("mobile /setup status = %d, want 404", recSetup.Code)
+	}
+
+	recLocal := httptest.NewRecorder()
+	localMux.ServeHTTP(recLocal, httptest.NewRequest(http.MethodGet, "/traffic", nil))
+	if recLocal.Code != http.StatusOK {
+		t.Fatalf("local /traffic status = %d, want 200", recLocal.Code)
+	}
+}
+
+func TestPartialSettingsDecodePreservesOmittedStringFields(t *testing.T) {
+	var in struct {
+		Region         *string `json:"region"`
+		ExcludeDomains *string `json:"exclude_domains"`
+	}
+	if err := json.Unmarshal([]byte(`{"region":"Shanghai"}`), &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.Region == nil || *in.Region != "Shanghai" {
+		t.Fatalf("region = %v, want Shanghai", in.Region)
+	}
+	if in.ExcludeDomains != nil {
+		t.Fatalf("omitted exclude_domains = %q, want nil", *in.ExcludeDomains)
+	}
+}
+
+func TestDNSLookupPreservesGroupPriorityAndCN(t *testing.T) {
+	groups := serviceGroupsForDNSNames([]string{"cdn.alicdn.com", "live.pvp.qq.com"})
+	want := []string{"honor_of_kings", "qq_wechat", "alipay_alibaba", "games"}
+	if len(groups) != len(want) {
+		t.Fatalf("groups = %v, want %v", groups, want)
+	}
+	for i := range want {
+		if groups[i] != want[i] {
+			t.Fatalf("groups[%d] = %q, want %q (full=%v)", i, groups[i], want[i], groups)
+		}
+	}
+	if !chinaRouteForDNSNames([]string{"sub.example.cn"}) {
+		t.Fatal("expected .cn subdomain to match China route")
+	}
+	if !chinaRouteForDNSNames([]string{"xn--f91ab.com"}) {
+		t.Fatal("expected Punycode cnDomainSuffixes entry to match")
+	}
+}
+
+func TestZeroReaderFillsLargeBuffersWithZeros(t *testing.T) {
+	buf := make([]byte, (128<<10)+17)
+	for i := range buf {
+		buf[i] = 0xaa
+	}
+	n, err := (zeroReader{}).Read(buf)
+	if err != nil || n != len(buf) {
+		t.Fatalf("Read = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+	for i, b := range buf {
+		if b != 0 {
+			t.Fatalf("non-zero byte at %d: %#x", i, b)
+		}
+	}
+}
+
+func TestParseDomainListFormats(t *testing.T) {
+	raw := []byte(`
+# comment line
+server=/bilibili.com/114.114.114.114
+local=/qq.com/223.5.5.5
+domain:iqiyi.com
+full:api.youku.com
+DOMAIN-SUFFIX,weibo.com,PROXY
+DOMAIN,www.jd.com,PROXY
+taobao.com # inline comment
+invalid domain with spaces
+蚂蚁.com
+`)
+	got := parseDomainList(raw)
+	for _, want := range []string{"bilibili.com", "qq.com", "iqiyi.com", "api.youku.com", "weibo.com", "www.jd.com", "taobao.com"} {
+		if _, ok := got[want]; !ok {
+			t.Fatalf("missing parsed domain %q in %v", want, got)
+		}
+	}
+	if len(got) != 7 {
+		t.Fatalf("parsed domain count = %d, want 7 (%v)", len(got), got)
+	}
+}
+
+func TestRulesFileOverrideAndExternalDomains(t *testing.T) {
+	origEngineDir := engineDir
+	engineDir = t.TempDir()
+	t.Cleanup(func() {
+		engineDir = origEngineDir
+		rulesMu.Lock()
+		rulesFileCache.loaded = false
+		externalDomainsCache.url = ""
+		externalDomainsCache.domains = nil
+		applyRoutingRulesLocked(defaultRules, nil)
+		rulesMu.Unlock()
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("server=/customcn.example.org/114.114.114.114\n"))
+	}))
+	defer srv.Close()
+
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	customRules := `{
+  "service_groups": [
+    {"name": "custom_svc", "domains": ["svc.example.net"]}
+  ]
+}`
+	if err := os.WriteFile(rulesPath, []byte(customRules), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &settings{
+		RulesFile:       rulesPath,
+		ChinaDomainsURL: srv.URL + "/accelerated-domains.china.conf",
+	}
+	refreshRoutingRules(cfg)
+
+	if !chinaRouteForDNSNames([]string{"sub.customcn.example.org"}) {
+		t.Fatal("expected external China domain to match")
+	}
+	groups := serviceGroupsForDNSNames([]string{"edge.svc.example.net"})
+	if len(groups) != 1 || groups[0] != "custom_svc" {
+		t.Fatalf("groups = %v, want [custom_svc]", groups)
 	}
 }

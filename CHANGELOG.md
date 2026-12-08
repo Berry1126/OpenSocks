@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.14
+
+### Bug fixes & reliability
+
+- Fixed Go daemon concurrency races (`c.api` pointer updates, `engine` line metadata reads, and `disconnect` synchronization), partial `POST /settings` overwrites, and mobile API route isolation (`/mobile/pairing` and `/setup` restricted to localhost).
+- Fixed `Set-Cookie` parsing via `resp.Cookies()`, traffic sampler `dt <= 0` / failed-read guards, `20013` retry detection, port-aware latency cache keys, bounded `engine.stop()` timeouts, and SOCKS5 dialer deadline/validation + upload byte accounting.
+- Fixed Flutter mobile speedtest polling deadlock on job error, `PairPage` HTTP client leak, and `refreshUntilSettled()` timeout feedback.
+
+### OpenWrt & standalone builds
+
+- Added BusyBox `hexdump` (with `od` fallback) for MIPS ELF endianness detection in `opensocks-minimal` (`#3`).
+- Aligned GitHub Actions workflow, `build-release.sh`, `sync-opkg-release.sh`, and documentation with standalone GitHub Releases builds and optional opkg signing keys.
+
+### Performance & configurable rules
+
+- Added mtime/size-based caching for UCI settings and LAN interface detection, 3-second integration state caching, single-command `nft list counters` collection, adaptive traffic sampling, O(labels) hash-map DNS matching, deduplicated parallel DNS resolution, HTTP connection pooling, and pooled/zero-copy speedtest buffers.
+- Externalized China domain lists (`china_domains_url`), service groups, direct CIDRs, and encrypted DNS lists into embedded `default_rules.json` with `/etc/opensocks/rules.json` override support.
+
 ## 0.2.13
 
 ### OpenWrt platforms

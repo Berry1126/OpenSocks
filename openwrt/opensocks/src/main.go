@@ -102,7 +102,8 @@ func runDaemon() {
 				continue
 			}
 			ctl.refreshSettings()
-			if ctl.engine.isRunning() && ctl.currentSettings().Mode == "smart" {
+			if cur := ctl.currentSettings(); ctl.engine.isRunning() && cur.Mode == "smart" {
+				refreshRoutingRules(&cur)
 				refreshDomainRoutes()
 			}
 		}

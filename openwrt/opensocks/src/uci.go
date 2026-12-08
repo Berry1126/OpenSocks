@@ -2,15 +2,36 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // uci access to /etc/config/opensocks. The daemon runs as root on OpenWrt,
 // so shelling out to `uci` is the idiomatic and robust way to read/write config.
 
-const uciRoot = "opensocks.settings"
+const (
+	uciRoot       = "opensocks.settings"
+	uciConfigPath = "/etc/config/opensocks"
+)
+
+var uciCache struct {
+	mu      sync.Mutex
+	valid   bool
+	modTime time.Time
+	size    int64
+	values  map[string]string
+}
+
+func invalidateUCICache() {
+	uciCache.mu.Lock()
+	uciCache.valid = false
+	uciCache.values = nil
+	uciCache.mu.Unlock()
+}
 
 type settings struct {
 	Token          string
@@ -30,28 +51,38 @@ type settings struct {
 	ExcludeCIDRs   string
 	SelectedLineID int
 	APIDomain      string
-	ControlPort    int
-	MobileEnabled  bool
-	MobilePort     int
-	GeoIPURL       string
-	EngineBinary   string
+	ControlPort       int
+	MobileEnabled     bool
+	MobilePort        int
+	GeoIPURL          string
+	ChinaRoutesURL    string
+	ChinaRoutesSHA256 string
+	ChinaDomainsURL   string
+	ChinaDomainsSHA256 string
+	RulesFile         string
+	EngineBinary      string
 }
 
 func readSettings() *settings {
 	values := uciSnapshot()
 	s := &settings{
-		Mode:          "smart",
-		Tun:           true,
-		FreeOnly:      true,
-		AutoConnect:   true,
-		AutoRoute:     true,
-		APIDomain:     "https://abscf2.fobwifi.com",
-		ControlPort:   9091,
-		MobileEnabled: true,
-		MobilePort:    9092,
-		GeoIPURL:      "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb",
-		EngineBinary:  "/usr/bin/ss-redir",
-		SessionCount:  1,
+		Mode:               "smart",
+		Tun:                true,
+		FreeOnly:           true,
+		AutoConnect:        true,
+		AutoRoute:          true,
+		APIDomain:          "https://abscf2.fobwifi.com",
+		ControlPort:        9091,
+		MobileEnabled:      true,
+		MobilePort:         9092,
+		GeoIPURL:           "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb",
+		ChinaRoutesURL:     envOr("OPENSOCKS_CHINA_ROUTES_URL", "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt"),
+		ChinaRoutesSHA256:  envOr("OPENSOCKS_CHINA_ROUTES_SHA256", ""),
+		ChinaDomainsURL:    envOr("OPENSOCKS_CHINA_DOMAINS_URL", "https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/accelerated-domains.china.conf"),
+		ChinaDomainsSHA256: envOr("OPENSOCKS_CHINA_DOMAINS_SHA256", ""),
+		RulesFile:          envOr("OPENSOCKS_RULES_FILE", "/etc/opensocks/rules.json"),
+		EngineBinary:       "/usr/bin/ss-redir",
+		SessionCount:       1,
 	}
 	s.Token = loadSession()
 	// One-time migration from releases that stored the session in UCI.
@@ -108,6 +139,21 @@ func readSettings() *settings {
 	if v := values["geoip_url"]; v != "" {
 		s.GeoIPURL = v
 	}
+	if v := values["china_routes_url"]; v != "" {
+		s.ChinaRoutesURL = v
+	}
+	if v := values["china_routes_sha256"]; v != "" {
+		s.ChinaRoutesSHA256 = v
+	}
+	if v := values["china_domains_url"]; v != "" {
+		s.ChinaDomainsURL = v
+	}
+	if v := values["china_domains_sha256"]; v != "" {
+		s.ChinaDomainsSHA256 = v
+	}
+	if v := values["rules_file"]; v != "" {
+		s.RulesFile = v
+	}
 	if v := values["engine_binary"]; v != "" {
 		s.EngineBinary = v
 	}
@@ -126,6 +172,7 @@ func saveToken(token string) {
 func uciDelete(option string) {
 	exec.Command("uci", "-q", "delete", uciRoot+"."+option).Run()
 	exec.Command("uci", "-q", "commit", "opensocks").Run()
+	invalidateUCICache()
 }
 
 func saveSetting(key, value string) {
@@ -137,9 +184,32 @@ func saveSettings(values map[string]string) {
 		exec.Command("uci", "-q", "set", uciRoot+"."+key+"="+value).Run()
 	}
 	exec.Command("uci", "-q", "commit", "opensocks").Run()
+	invalidateUCICache()
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 func uciSnapshot() map[string]string {
+	var statMod time.Time
+	var statSize int64
+	hasStat := false
+	if info, err := os.Stat(uciConfigPath); err == nil {
+		statMod, statSize, hasStat = info.ModTime(), info.Size(), true
+		uciCache.mu.Lock()
+		if uciCache.valid && uciCache.modTime.Equal(statMod) && uciCache.size == statSize {
+			cached := cloneStringMap(uciCache.values)
+			uciCache.mu.Unlock()
+			return cached
+		}
+		uciCache.mu.Unlock()
+	}
+
 	out, err := exec.Command("uci", "-q", "show", uciRoot).Output()
 	if err != nil {
 		return map[string]string{}
@@ -159,6 +229,14 @@ func uciSnapshot() map[string]string {
 		}
 		values[key] = value
 	}
+	if hasStat {
+		uciCache.mu.Lock()
+		uciCache.valid = true
+		uciCache.modTime = statMod
+		uciCache.size = statSize
+		uciCache.values = cloneStringMap(values)
+		uciCache.mu.Unlock()
+	}
 	return values
 }
 
@@ -175,6 +253,7 @@ func uciSet(option, value string) {
 	// wrapped in quotes — uci would store them literally.
 	exec.Command("uci", "-q", "set", uciRoot+"."+option+"="+value).Run()
 	exec.Command("uci", "-q", "commit", "opensocks").Run()
+	invalidateUCICache()
 }
 
 func uciBool(option string, def bool) bool {

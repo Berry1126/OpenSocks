@@ -71,7 +71,7 @@ func cleanupStaleEngine() {
 		}
 		text := strings.ReplaceAll(string(cmdline), "\x00", " ")
 		if strings.Contains(text, "ss-redir") && strings.Contains(text, engineDir+"/config") {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
+			_ = terminatePID(pid)
 		}
 	}
 }
@@ -230,7 +230,7 @@ func buildRules(mode string) []string {
 		// smart / default routing: only Chinese sites & IPs go through the
 		// proxy; everything else (Twitter, YouTube, ...) flows via the WAN
 		// directly (MATCH,DIRECT).
-		for _, d := range cnDomainSuffixes {
+		for _, d := range currentChinaDomains() {
 			rules = append(rules, "DOMAIN-SUFFIX,"+d+",PROXY")
 		}
 		rules = append(rules, "GEOIP,CN,PROXY")
@@ -243,63 +243,8 @@ func buildRules(mode string) []string {
 	return rules
 }
 
-// cnDomainSuffixes covers the major Chinese streaming/media/social services
-// so they are proxied even when the GeoIP database is not (yet) installed.
-// The server's clash_rule endpoint was removed (404 on current servers),
-// so this built-in list replaces it.
-var cnDomainSuffixes = []string{
-	// video / streaming
-	"bilibili.com", "b23.tv", "bilivideo.com", "bilivideo.cn", "bilibili.cn", "hdslb.com",
-	"iqiyi.com", "iqiyipic.com", "qiyi.com", "71.am",
-	"youku.com", "youkucdn.com", "youku.net", "tudou.com",
-	"qq.com", "gtimg.com", "qpic.cn", "qqvideo.com", "tencent.com", "tencentmusic.com",
-	"y.qq.com", "music.qq.com", "qqmusic.com",
-	"mgtv.com", "hunantv.com", "imgsfs.com",
-	"sohu.com", "sohucs.com",
-	"le.com", "letv.com", "lemall.com",
-	"163.com", "netease.com", "music.163.com", "126.net",
-	"kugou.com", "kuwo.cn", "kuaishou.com", "douyin.com", "douyincdn.com",
-	"kuaishoucdn.com", "zhibo.tv",
-	"cntv.cn", "cctv.com", "wasu.cn", "wasuband.cn",
-	"pptv.com", "china.com", "fun.tv",
-	// social / messaging
-	"weibo.com", "weibo.cn", "sina.com.cn", "sinaimg.cn", "sinajs.cn", "weibo.com",
-	"weixin.qq.com", "wechat.com", "wechatinc.com", "wx.qq.com",
-	"zhihu.com", "zhimg.com",
-	"douban.com", "doubanio.com",
-	"xiaohongshu.com", "xhscdn.com",
-	"tieba.baidu.com", "baidu.com", "bdstatic.com", "bdimg.com", "bcebos.com", "baidupcs.com",
-	"iqiyi.com",
-	// e-commerce
-	"taobao.com", "tmall.com", "alicdn.com", "alibaba.com", "alibabacloud.com", "aliyuncs.com",
-	"jd.com", "jdcdn.com", "360buyimg.com", "pinduoduo.com", "yangkeduo.com",
-	"meituan.com", "dianping.com", "ele.me", "kaola.com", "suning.com",
-	// payment / travel
-	"alipay.com", "wechatpay.com", "unionpay.com", "12306.cn", "ctrip.com", "qunar.com",
-	// maps / news
-	"amap.com", "autonavi.com", "baidu.com",
-	"gmw.cn", "people.com.cn", "xinhuanet.com", "chinanews.com", "thepaper.cn", "ifeng.com",
-	// finance
-	"eastmoney.com", "sinafinance.cn", "hexun.com", "xueqiu.com", "cs.com.cn", "10jqka.com.cn",
-	// cloud / common CN CDN
-	"myqcloud.com", "qcloud.com", "chinacache.com", "cdngslb.com",
-	// domestic games / launchers / account and payment services
-	"mihoyo.com", "hoyolab.com", "yuanshen.com", "bh3.com", "benghuai.com", "mhyurl.cn",
-	"game.qq.com", "ieg.com", "wegame.com.cn", "dnf.qq.com", "lol.qq.com", "pvp.qq.com",
-	// 王者荣耀: official site, game assets, login/SDK, telemetry and push.
-	// Match-by-suffix includes every subdomain. PVP server IPs are additionally
-	// covered by the China CIDR set, including UDP endpoints without DNS names.
-	"game.gtimg.cn", "dlied5.qq.com", "ossweb-img.qq.com", "sqimg.qq.com",
-	"msdk.qq.com", "gcloud.qq.com", "tpns.tencent.com", "bugly.qq.com",
-	"neteasegames.com", "163yun.com", "xyq.163.com", "mc.163.com", "my.163.com",
-	"wanmei.com", "perfectworld.com.cn", "changyou.com", "cy.com", "shengqugames.com", "sdo.com",
-	"biligame.com", "biligame.net", "4399.com", "7k7k.com", "9game.cn", "uc.cn",
-	"kuaikanmanhua.com", "acfun.cn", "acfun.com", "douyu.com", "douyucdn.cn", "huya.com",
-	// payment, identity, banking and mini-program infrastructure
-	"alipayobjects.com", "alipaydev.com", "antfin.com", "蚂蚁.com", "tenpay.com", "95516.com",
-	"weixinbridge.com", "qlogo.cn", "qcloudimg.com", "qqmail.com", "foxmail.com",
-	"cmbchina.com", "icbc.com.cn", "ccb.com", "abchina.com", "bankcomm.com", "boc.cn",
-}
+// cnDomainSuffixes is initialized from default_rules.json (and updated by rules.go).
+var cnDomainSuffixes []string
 
 func defaultStr(s, d string) string {
 	if s == "" {
@@ -390,8 +335,7 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 	if len(connections) >= 2 {
 		e.cmd2, err = startOne(connections[1], dualPort, engineDir+"/config-2.yaml", true)
 		if err != nil {
-			_ = e.cmd.Process.Signal(syscall.SIGTERM)
-			e.cmd.Wait()
+			stopCmd(e.cmd, 3*time.Second)
 			e.cmd = nil
 			return fmt.Errorf("second ss-redir start failed: %w", err)
 		}
@@ -403,13 +347,9 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 	if len(connections) >= 3 {
 		e.cmd3, err = startOne(connections[2], triplePort, engineDir+"/config-3.yaml", true)
 		if err != nil {
-			if e.cmd2 != nil {
-				_ = e.cmd2.Process.Signal(syscall.SIGTERM)
-				e.cmd2.Wait()
-				e.cmd2 = nil
-			}
-			_ = e.cmd.Process.Signal(syscall.SIGTERM)
-			e.cmd.Wait()
+			stopCmd(e.cmd2, 3*time.Second)
+			e.cmd2 = nil
+			stopCmd(e.cmd, 3*time.Second)
 			e.cmd = nil
 			return fmt.Errorf("third ss-redir start failed: %w", err)
 		}
@@ -443,24 +383,36 @@ func (e *engine) sessionLineStatuses() []sessionLineStatus {
 	return append([]sessionLineStatus(nil), e.sessionLines...)
 }
 
+func (e *engine) lineInfo() (int, string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lineID, e.lineName
+}
+
+func stopCmd(cmd *exec.Cmd, timeout time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
 func (e *engine) stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.cmd != nil && e.cmd.Process != nil {
-		e.cmd.Process.Signal(syscall.SIGTERM)
-		e.cmd.Wait()
-		e.cmd = nil
-	}
-	if e.cmd2 != nil && e.cmd2.Process != nil {
-		e.cmd2.Process.Signal(syscall.SIGTERM)
-		e.cmd2.Wait()
-		e.cmd2 = nil
-	}
-	if e.cmd3 != nil && e.cmd3.Process != nil {
-		e.cmd3.Process.Signal(syscall.SIGTERM)
-		e.cmd3.Wait()
-		e.cmd3 = nil
-	}
+	stopCmd(e.cmd, 3*time.Second)
+	e.cmd = nil
+	stopCmd(e.cmd2, 3*time.Second)
+	e.cmd2 = nil
+	stopCmd(e.cmd3, 3*time.Second)
+	e.cmd3 = nil
 	e.connected = false
 	e.lineName = ""
 	e.lineID = 0

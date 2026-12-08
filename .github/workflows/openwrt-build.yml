@@ -34,6 +34,12 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential ca-certificates cmake git gzip tar
 
+      - name: Run Go vet and unit tests
+        run: |
+          cd openwrt/opensocks/src
+          go vet ./...
+          go test ./...
+
       - name: Build pinned OpenWrt usign
         run: |
           git clone --no-checkout https://git.openwrt.org/project/usign.git "${RUNNER_TEMP}/usign"
@@ -44,10 +50,11 @@ jobs:
       - name: Build OpenWrt packages
         env:
           OPKG_SIGNING_KEY: ${{ secrets.OPKG_SIGNING_KEY }}
+          OPKG_PUBLIC_KEY: ${{ secrets.OPKG_PUBLIC_KEY }}
+          OPKG_FEED_BASE: ${{ vars.OPKG_FEED_BASE }}
           OPENWRT_ONLY: "1"
           RELEASE_DIR: ${{ runner.temp }}/opensocks-release
         run: |
-          test -n "$OPKG_SIGNING_KEY" || { echo 'OPKG_SIGNING_KEY secret is required' >&2; exit 1; }
           VERSION="$(sed -n 's/^PKG_VERSION:=//p' openwrt/opensocks/Makefile)"
           RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' openwrt/opensocks/Makefile)"
           test -n "$VERSION" && test -n "$RELEASE"
@@ -58,28 +65,49 @@ jobs:
             test "$(sed -n 's/^PKG_VERSION:=//p' "$makefile")" = "$VERSION"
             test "$(sed -n 's/^PKG_RELEASE:=//p' "$makefile")" = "$RELEASE"
           done
-          umask 077
-          printf '%s\n' "$OPKG_SIGNING_KEY" > "${RUNNER_TEMP}/opensocks-usign.sec"
-          OPENWRT_ONLY=1 \
-          REQUIRE_SIGNATURE=1 \
-          RELEASE_DIR="$RELEASE_DIR" \
-          VERSION="$VERSION" \
-          RELEASE="$RELEASE" \
-          USIGN="${RUNNER_TEMP}/usign/build/usign" \
-          OPKG_SIGNING_KEY_FILE="${RUNNER_TEMP}/opensocks-usign.sec" \
-          OPKG_PUBLIC_KEY_FILE="$GITHUB_WORKSPACE/keys/d24a5e234001294c" \
-          ./tools/build-release.sh
+          FEED_BASE="${OPKG_FEED_BASE:-https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}}"
+          if [ -n "$OPKG_SIGNING_KEY" ]; then
+            umask 077
+            printf '%s\n' "$OPKG_SIGNING_KEY" > "${RUNNER_TEMP}/opensocks-usign.sec"
+            FP="$("${RUNNER_TEMP}/usign/build/usign" -F -s "${RUNNER_TEMP}/opensocks-usign.sec")"
+            if [ -n "$OPKG_PUBLIC_KEY" ]; then
+              printf '%s\n' "$OPKG_PUBLIC_KEY" > "${RUNNER_TEMP}/opensocks-usign.pub"
+            elif [ -f "$GITHUB_WORKSPACE/keys/$FP" ]; then
+              cp "$GITHUB_WORKSPACE/keys/$FP" "${RUNNER_TEMP}/opensocks-usign.pub"
+            else
+              echo "Public key for fingerprint $FP is required (set OPKG_PUBLIC_KEY secret or add keys/$FP)" >&2
+              exit 1
+            fi
+            OPENWRT_ONLY=1 \
+            REQUIRE_SIGNATURE=1 \
+            FEED_BASE="$FEED_BASE" \
+            RELEASE_DIR="$RELEASE_DIR" \
+            VERSION="$VERSION" \
+            RELEASE="$RELEASE" \
+            USIGN="${RUNNER_TEMP}/usign/build/usign" \
+            OPKG_SIGNING_KEY_FILE="${RUNNER_TEMP}/opensocks-usign.sec" \
+            OPKG_PUBLIC_KEY_FILE="${RUNNER_TEMP}/opensocks-usign.pub" \
+            ./tools/build-release.sh
+          else
+            echo "OPKG_SIGNING_KEY secret not set; building unsigned release feed for standalone installation."
+            OPENWRT_ONLY=1 \
+            REQUIRE_SIGNATURE=0 \
+            FEED_BASE="$FEED_BASE" \
+            RELEASE_DIR="$RELEASE_DIR" \
+            VERSION="$VERSION" \
+            RELEASE="$RELEASE" \
+            ./tools/build-release.sh
+          fi
 
       - name: Verify opkg feed
         env:
+          OPKG_SIGNING_KEY: ${{ secrets.OPKG_SIGNING_KEY }}
+          OPKG_PUBLIC_KEY: ${{ secrets.OPKG_PUBLIC_KEY }}
           RELEASE_DIR: ${{ runner.temp }}/opensocks-release
         run: |
           test -s "$RELEASE_DIR/Packages"
           test -s "$RELEASE_DIR/Packages.gz"
-          test -s "$RELEASE_DIR/Packages.sig"
           test -s "$RELEASE_DIR/SHA256SUMS"
-          test -s "$RELEASE_DIR/SHA256SUMS.sig"
-          test -s "$RELEASE_DIR/d24a5e234001294c"
           ipk_count="$(find "$RELEASE_DIR" -maxdepth 1 -name '*.ipk' | wc -l | tr -d ' ')"
           # multi-arch: luci + minimal + at least mipsel and one aarch64 opensocks package
           test "$ipk_count" -ge 4
@@ -91,8 +119,14 @@ jobs:
           grep -q 'X-OpenSocks-Binary-URL-arm64:' "$RELEASE_DIR/Packages"
           gzip -t "$RELEASE_DIR/Packages.gz"
           (cd "$RELEASE_DIR" && shasum -a 256 -c SHA256SUMS)
-          "${RUNNER_TEMP}/usign/build/usign" -V -m "$RELEASE_DIR/Packages" -p "$GITHUB_WORKSPACE/keys/d24a5e234001294c" -x "$RELEASE_DIR/Packages.sig"
-          "${RUNNER_TEMP}/usign/build/usign" -V -m "$RELEASE_DIR/SHA256SUMS" -p "$GITHUB_WORKSPACE/keys/d24a5e234001294c" -x "$RELEASE_DIR/SHA256SUMS.sig"
+          if [ -n "$OPKG_SIGNING_KEY" ]; then
+            FP="$("${RUNNER_TEMP}/usign/build/usign" -F -s "${RUNNER_TEMP}/opensocks-usign.sec")"
+            test -s "$RELEASE_DIR/$FP"
+            test -s "$RELEASE_DIR/Packages.sig"
+            test -s "$RELEASE_DIR/SHA256SUMS.sig"
+            "${RUNNER_TEMP}/usign/build/usign" -V -m "$RELEASE_DIR/Packages" -p "$RELEASE_DIR/$FP" -x "$RELEASE_DIR/Packages.sig"
+            "${RUNNER_TEMP}/usign/build/usign" -V -m "$RELEASE_DIR/SHA256SUMS" -p "$RELEASE_DIR/$FP" -x "$RELEASE_DIR/SHA256SUMS.sig"
+          fi
 
       - name: Upload OpenWrt artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -109,10 +143,16 @@ jobs:
           RELEASE_DIR: ${{ runner.temp }}/opensocks-release
         run: |
           case "$GITHUB_REF_NAME" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "Invalid release tag: $GITHUB_REF_NAME" >&2; exit 1;; esac
-          ./tools/release-notes.sh "$GITHUB_REF_NAME" > "${RUNNER_TEMP}/release-notes.md"
-          test -s "${RUNNER_TEMP}/release-notes.md"
-          gh release create "$GITHUB_REF_NAME" "$RELEASE_DIR"/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "OpenSocks ${GITHUB_REF_NAME#v}" \
-            --notes-file "${RUNNER_TEMP}/release-notes.md"
+          if ./tools/release-notes.sh "$GITHUB_REF_NAME" > "${RUNNER_TEMP}/release-notes.md" && [ -s "${RUNNER_TEMP}/release-notes.md" ]; then
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_DIR"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "OpenSocks ${GITHUB_REF_NAME#v}" \
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_DIR"/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "OpenSocks ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi

@@ -1,10 +1,42 @@
 #!/bin/sh
 set -eu
 
-repository="${GITHUB_REPOSITORY:-NarYuki/OpenSocks}"
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+detect_repo_slug() {
+	if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+		printf '%s\n' "$GITHUB_REPOSITORY"
+		return 0
+	fi
+	remote="$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)"
+	remote="${remote%.git}"
+	case "$remote" in
+		https://github.com/*) printf '%s\n' "${remote#https://github.com/}"; return 0 ;;
+		git@github.com:*) printf '%s\n' "${remote#git@github.com:}"; return 0 ;;
+	esac
+	printf '%s\n' "Berry1126/OpenSocks"
+}
+
+repository="$(detect_repo_slug)"
 publish_root="${PUBLISH_ROOT:-/srv/opensocks-repo}"
 usign_bin="${USIGN:-/usr/local/bin/usign}"
-public_key_fingerprint="d24a5e234001294c"
+public_key_fingerprint="${PUBLIC_KEY_FINGERPRINT:-}"
+if [ -z "$public_key_fingerprint" ] && [ -d "$ROOT/keys" ]; then
+	for kf in "$ROOT"/keys/*; do
+		base_kf="$(basename "$kf")"
+		case "$base_kf" in
+			README.md|'*') continue ;;
+			*)
+				if [ -z "$public_key_fingerprint" ]; then
+					public_key_fingerprint="$base_kf"
+				else
+					public_key_fingerprint=""
+					break
+				fi
+				;;
+		esac
+	done
+fi
+public_key_fingerprint="${public_key_fingerprint:-d24a5e234001294c}"
 api="https://api.github.com/repos/$repository/releases/latest"
 
 tag="${RELEASE_TAG:-}"
@@ -52,8 +84,9 @@ package_assets="$(
 		BEGIN { RS=""; FS="\n" }
 		{
 			for (i = 1; i <= NF; i++) {
-				if ($i ~ /^Filename: by-sha\//) {
-					sub(/^Filename: by-sha\/[0-9a-f]+\//, "", $i)
+				if ($i ~ /^Filename: /) {
+					sub(/^Filename: /, "", $i)
+					sub(/^by-sha\/[0-9a-f]+\//, "", $i)
 					print $i
 				}
 			}

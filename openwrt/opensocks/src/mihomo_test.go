@@ -84,3 +84,18 @@ func TestGenerateConfigNoProxy(t *testing.T) {
 		t.Fatal("expected error for empty config")
 	}
 }
+
+func TestCNDomainSuffixesAreUniqueAndASCII(t *testing.T) {
+	seen := map[string]bool{}
+	for _, domain := range cnDomainSuffixes {
+		if seen[domain] {
+			t.Fatalf("duplicate domain in cnDomainSuffixes: %q", domain)
+		}
+		seen[domain] = true
+		for i := 0; i < len(domain); i++ {
+			if domain[i] >= 0x80 {
+				t.Fatalf("non-ASCII domain in cnDomainSuffixes: %q", domain)
+			}
+		}
+	}
+}

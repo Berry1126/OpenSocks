@@ -24,16 +24,14 @@ OpenSocks 是用于在 OpenWrt 上使用 Transocks（穿梭）中国回国线路
 
 ## 安装
 
-推荐使用软件源：
+可以从 [GitHub Releases](https://github.com/Berry1126/OpenSocks/releases/latest) 直接下载 IPK 安装，或运行 `./tools/build-release.sh` 本地构建发布包：
 
 ```sh
-wget -O /etc/opkg/keys/d24a5e234001294c https://rel.n4t.su/opkg/d24a5e234001294c
-echo 'src/gz opensocks https://rel.n4t.su/opkg' >> /etc/opkg/customfeeds.conf
 opkg update
-opkg install opensocks-minimal luci-app-opensocks
+opkg install ./opensocks_<version>_<arch>.ipk ./luci-app-opensocks_<version>_all.ipk
+# 或安装轻量启动器 + LuCI
+opkg install ./opensocks-minimal_<version>_all.ipk ./luci-app-opensocks_<version>_all.ipk
 ```
-
-也可以从 [GitHub Releases](https://github.com/NarYuki/OpenSocks/releases/latest) 下载 IPK 后直接安装。完整的安装、登录、功能和手机配对说明请参阅：
 
 完整包现同时提供多种 CPU 架构（例如 `mipsel_24kc`、`aarch64_cortex-a53`、`aarch64_cortex-a53_neon-vfpv4`）。`opensocks-minimal` 仍为 `all` 架构，会按 `uname -m` 自动选择对应的 daemon 二进制。
 
@@ -42,7 +40,7 @@ opkg install opensocks-minimal luci-app-opensocks
 - [English Wiki](https://github.com/NarYuki/OpenSocks/wiki/Home-en)
 - [日本語 Wiki](https://github.com/NarYuki/OpenSocks/wiki/Home-ja)
 
-手机应用：Android APK可从[最新Release](https://github.com/NarYuki/OpenSocks/releases/latest)下载；iOS版通过[TestFlight](https://testflight.apple.com/join/eT82PtM1)安装。
+手机应用：Android APK可从[最新Release](https://github.com/Berry1126/OpenSocks/releases/latest)下载；iOS版通过[TestFlight](https://testflight.apple.com/join/eT82PtM1)安装。
 
 ## 项目结构
 

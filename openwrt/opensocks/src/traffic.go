@@ -6,15 +6,18 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const trafficStorePath = "/etc/opensocks/traffic.json"
 const serviceTrafficSchema = 2
 
-var allCountersRE = regexp.MustCompile(`(?s)counter ([a-zA-Z0-9_]+) \{.*?bytes ([0-9]+)`)
+var (
+	allCountersRE        = regexp.MustCompile(`(?s)counter ([a-zA-Z0-9_]+) \{.*?bytes ([0-9]+)`)
+	lastTrafficQueryUnix atomic.Int64
+)
 
 type serviceTraffic struct {
 	Up    uint64 `json:"up_bytes"`
@@ -36,25 +39,20 @@ var trafficState struct {
 	UpRate, DownRate float64
 }
 
-func readNFTCounters() map[string]uint64 {
-	var commands strings.Builder
-	commands.WriteString("list counter inet opensocks proxy_up\nlist counter inet opensocks proxy_down\n")
-	for _, g := range chinaServiceGroups {
-		commands.WriteString("list counter inet opensocks svc_" + g.Name + "_up\nlist counter inet opensocks svc_" + g.Name + "_down\n")
-	}
-	commands.WriteString("list counter inet opensocks svc_other_china_up\nlist counter inet opensocks svc_other_china_down\n")
-	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(commands.String())
-	out, err := cmd.Output()
+func readNFTCounters() (map[string]uint64, bool) {
+	out, err := exec.Command("nft", "list", "counters", "table", "inet", "opensocks").Output()
 	if err != nil {
-		return map[string]uint64{}
+		return nil, false
 	}
 	result := map[string]uint64{}
 	for _, m := range allCountersRE.FindAllSubmatch(out, -1) {
 		v, _ := strconv.ParseUint(string(m[2]), 10, 64)
 		result[string(m[1])] = v
 	}
-	return result
+	if len(result) == 0 {
+		return nil, false
+	}
+	return result, true
 }
 
 func loadTrafficTotals() persistedTraffic {
@@ -106,6 +104,48 @@ func delta(current, previous uint64) uint64 {
 	return current
 }
 
+func applyTrafficSample(current, previous map[string]uint64, dt float64) {
+	trafficState.Lock()
+	defer trafficState.Unlock()
+	if len(previous) == 0 {
+		return
+	}
+	du, dd := delta(current["proxy_up"], previous["proxy_up"]), delta(current["proxy_down"], previous["proxy_down"])
+	trafficState.Data.Up += du
+	trafficState.Data.Down += dd
+	if dt > 0 {
+		upNow, downNow := float64(du)/dt, float64(dd)/dt
+		if upNow > 0 {
+			trafficState.UpRate = upNow
+		} else {
+			trafficState.UpRate *= 0.6
+		}
+		if downNow > 0 {
+			trafficState.DownRate = downNow
+		} else {
+			trafficState.DownRate *= 0.6
+		}
+	}
+	for _, g := range currentServiceGroups() {
+		s := trafficState.Data.Services[g.Name]
+		if s == nil {
+			s = &serviceTraffic{}
+			trafficState.Data.Services[g.Name] = s
+		}
+		s.Up += delta(current["svc_"+g.Name+"_up"], previous["svc_"+g.Name+"_up"])
+		s.Down += delta(current["svc_"+g.Name+"_down"], previous["svc_"+g.Name+"_down"])
+		s.Total = s.Up + s.Down
+	}
+	s := trafficState.Data.Services["other_china"]
+	if s == nil {
+		s = &serviceTraffic{}
+		trafficState.Data.Services["other_china"] = s
+	}
+	s.Up += delta(current["svc_other_china_up"], previous["svc_other_china_up"])
+	s.Down += delta(current["svc_other_china_down"], previous["svc_other_china_down"])
+	s.Total = s.Up + s.Down
+}
+
 func startTrafficSampler() {
 	trafficState.Data = loadTrafficTotals()
 	saveTrafficTotals()
@@ -124,56 +164,35 @@ func startTrafficSampler() {
 				time.Sleep(time.Second)
 				continue
 			}
-			now, current := time.Now(), readNFTCounters()
-			trafficState.Lock()
-			if !previousAt.IsZero() {
-				dt := now.Sub(previousAt).Seconds()
-				du, dd := delta(current["proxy_up"], previous["proxy_up"]), delta(current["proxy_down"], previous["proxy_down"])
-				trafficState.Data.Up += du
-				trafficState.Data.Down += dd
-				upNow, downNow := float64(du)/dt, float64(dd)/dt
-				if upNow > 0 {
-					trafficState.UpRate = upNow
-				} else {
-					trafficState.UpRate *= 0.6
+			now := time.Now()
+			current, ok := readNFTCounters()
+			if ok {
+				if !previousAt.IsZero() && len(previous) > 0 {
+					applyTrafficSample(current, previous, now.Sub(previousAt).Seconds())
 				}
-				if downNow > 0 {
-					trafficState.DownRate = downNow
-				} else {
-					trafficState.DownRate *= 0.6
-				}
-				for _, g := range chinaServiceGroups {
-					s := trafficState.Data.Services[g.Name]
-					if s == nil {
-						s = &serviceTraffic{}
-						trafficState.Data.Services[g.Name] = s
-					}
-					s.Up += delta(current["svc_"+g.Name+"_up"], previous["svc_"+g.Name+"_up"])
-					s.Down += delta(current["svc_"+g.Name+"_down"], previous["svc_"+g.Name+"_down"])
-					s.Total = s.Up + s.Down
-				}
-				s := trafficState.Data.Services["other_china"]
-				if s == nil {
-					s = &serviceTraffic{}
-					trafficState.Data.Services["other_china"] = s
-				}
-				s.Up += delta(current["svc_other_china_up"], previous["svc_other_china_up"])
-				s.Down += delta(current["svc_other_china_down"], previous["svc_other_china_down"])
-				s.Total = s.Up + s.Down
+				previous, previousAt = current, now
+			} else {
+				trafficState.Lock()
+				trafficState.UpRate *= 0.6
+				trafficState.DownRate *= 0.6
+				trafficState.Unlock()
 			}
-			trafficState.Unlock()
-			previous, current, previousAt = current, nil, now
 			select {
 			case <-saveTicker.C:
 				saveTrafficTotals()
 			default:
 			}
-			time.Sleep(time.Second)
+			interval := 5 * time.Second
+			if last := lastTrafficQueryUnix.Load(); last > 0 && time.Now().Unix()-last <= 10 {
+				interval = time.Second
+			}
+			time.Sleep(interval)
 		}
 	}()
 }
 
 func trafficStats() map[string]any {
+	lastTrafficQueryUnix.Store(time.Now().Unix())
 	trafficState.Lock()
 	defer trafficState.Unlock()
 	d := trafficState.Data

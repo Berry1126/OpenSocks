@@ -33,6 +33,7 @@ class OpenSocksApi {
     String method = 'GET',
     Map<String, dynamic>? body,
     int timeout = 35,
+    bool throwOnErrorField = true,
   }) async {
     try {
       final uri = Uri.parse(
@@ -74,7 +75,7 @@ class OpenSocksApi {
         );
       }
       final data = Map<String, dynamic>.from(decoded);
-      if (data['error'] != null) {
+      if (throwOnErrorField && data['error'] != null) {
         throw OpenSocksApiException(
           OpenSocksApiErrorKind.server,
           statusCode: res.statusCode,
@@ -91,8 +92,11 @@ class OpenSocksApi {
     }
   }
 
-  Future<Map<String, dynamic>> get(String path, {int timeout = 35}) =>
-      request(path, timeout: timeout);
+  Future<Map<String, dynamic>> get(
+    String path, {
+    int timeout = 35,
+    bool throwOnErrorField = true,
+  }) => request(path, timeout: timeout, throwOnErrorField: throwOnErrorField);
   Future<Map<String, dynamic>> post(
     String path, [
     Map<String, dynamic>? body,

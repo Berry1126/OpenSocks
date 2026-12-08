@@ -2,12 +2,48 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+VERSION="${VERSION:-$(sed -n 's/^PKG_VERSION:=//p' "$ROOT/openwrt/opensocks/Makefile" | head -n 1)}"
 VERSION="${VERSION:-0.2.13}"
+RELEASE="${RELEASE:-$(sed -n 's/^PKG_RELEASE:=//p' "$ROOT/openwrt/opensocks/Makefile" | head -n 1)}"
 RELEASE="${RELEASE:-1}"
 OUT="${RELEASE_DIR:-$ROOT/../release/$VERSION}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT INT TERM
-FEED_BASE="${FEED_BASE:-https://rel.n4t.su/opkg}"
+
+detect_repo_slug() {
+	if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+		printf '%s\n' "$GITHUB_REPOSITORY"
+		return 0
+	fi
+	remote="$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)"
+	remote="${remote%.git}"
+	case "$remote" in
+		https://github.com/*)
+			printf '%s\n' "${remote#https://github.com/}"
+			return 0
+			;;
+		git@github.com:*)
+			printf '%s\n' "${remote#git@github.com:}"
+			return 0
+			;;
+	esac
+	printf '%s\n' "Berry1126/OpenSocks"
+}
+
+REPO_SLUG="$(detect_repo_slug)"
+FEED_BASE="${FEED_BASE:-https://github.com/${REPO_SLUG}/releases/download/v${VERSION}}"
+FEED_BASE="${FEED_BASE%/}"
+FEED_LAYOUT="${FEED_LAYOUT:-auto}"
+if [ "$FEED_LAYOUT" = "auto" ]; then
+	case "$FEED_BASE" in
+		https://github.com/*/releases/*) FEED_LAYOUT="flat" ;;
+		*) FEED_LAYOUT="by-sha" ;;
+	esac
+fi
+if [ "$FEED_LAYOUT" != "flat" ] && [ "$FEED_LAYOUT" != "by-sha" ]; then
+	printf 'Invalid FEED_LAYOUT: %s (expected auto, flat, or by-sha)\n' "$FEED_LAYOUT" >&2
+	exit 1
+fi
 
 mkdir -p "$OUT"
 rm -f "$OUT"/*
@@ -51,7 +87,7 @@ build_go_binary() {
 		esac
 		# shellcheck disable=SC2086
 		env CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" $extra_env \
-			go build -trimpath -ldflags='-s -w' -o "$output" .
+			go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o "$output" .
 	)
 }
 
@@ -132,7 +168,35 @@ if [ ! -f "$WORK/sha-$default_suffix" ]; then
 fi
 default_sha="$(cat "$WORK/sha-$default_suffix")"
 default_gz="opensocks-linux-${default_suffix}.gz"
-default_url="${BINARY_URL:-$FEED_BASE/by-sha/$default_sha/$default_gz}"
+if [ "$FEED_LAYOUT" = "flat" ]; then
+	default_url="${BINARY_URL:-$FEED_BASE/$default_gz}"
+else
+	default_url="${BINARY_URL:-$FEED_BASE/by-sha/$default_sha/$default_gz}"
+fi
+
+USIGN_BIN="${USIGN:-usign}"
+SIGNING_KEY="${OPKG_SIGNING_KEY_FILE:-}"
+PUBLIC_KEY="${OPKG_PUBLIC_KEY_FILE:-}"
+key_fingerprint=""
+if [ -n "$SIGNING_KEY" ]; then
+	[ -f "$SIGNING_KEY" ] || { printf 'Signing key not found: %s\n' "$SIGNING_KEY" >&2; exit 1; }
+	command -v "$USIGN_BIN" >/dev/null 2>&1 || [ -x "$USIGN_BIN" ] || {
+		printf 'usign executable not found: %s\n' "$USIGN_BIN" >&2
+		exit 1
+	}
+	if [ -z "$PUBLIC_KEY" ]; then
+		derived_fp="$("$USIGN_BIN" -F -s "$SIGNING_KEY")"
+		if [ -f "$ROOT/keys/$derived_fp" ]; then
+			PUBLIC_KEY="$ROOT/keys/$derived_fp"
+		fi
+	fi
+	[ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] || { printf 'Public key not found: %s\n' "$PUBLIC_KEY" >&2; exit 1; }
+	key_fingerprint="$($USIGN_BIN -F -p "$PUBLIC_KEY")"
+elif [ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ]; then
+	if command -v "$USIGN_BIN" >/dev/null 2>&1 || [ -x "$USIGN_BIN" ]; then
+		key_fingerprint="$($USIGN_BIN -F -p "$PUBLIC_KEY")"
+	fi
+fi
 
 arch_control_extra=""
 arch_postinst_case=""
@@ -140,7 +204,11 @@ while IFS= read -r suffix; do
 	[ -n "$suffix" ] || continue
 	sha="$(cat "$WORK/sha-$suffix")"
 	gz="opensocks-linux-${suffix}.gz"
-	url="$FEED_BASE/by-sha/$sha/$gz"
+	if [ "$FEED_LAYOUT" = "flat" ]; then
+		url="$FEED_BASE/$gz"
+	else
+		url="$FEED_BASE/by-sha/$sha/$gz"
+	fi
 	arch_control_extra="${arch_control_extra}X-OpenSocks-Binary-SHA256-${suffix}: ${sha}
 X-OpenSocks-Binary-URL-${suffix}: ${url}
 "
@@ -176,7 +244,13 @@ detect_suffix() {
 	case "\$(uname -m)" in
 		mipsel) printf '%s\n' mipsle ;;
 		mips)
-			elf_data="\$(od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' ')"
+			if command -v hexdump >/dev/null 2>&1; then
+				elf_data="\$(hexdump -s 5 -n 1 -e '1/1 "%u"' /bin/busybox 2>/dev/null | tr -d ' \n')"
+			elif command -v od >/dev/null 2>&1; then
+				elf_data="\$(od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' \n')"
+			else
+				return 1
+			fi
 			case "\$elf_data" in
 				1) printf '%s\n' mipsle ;;
 				2) printf '%s\n' mips ;;
@@ -215,8 +289,13 @@ uci commit opensocks
 exit 0
 EOF
 cp "$ROOT/openwrt/opensocks-minimal/files/etc/init.d/opensocks" "$minimal_data/etc/init.d/opensocks"
-cp "$ROOT/openwrt/opensocks-minimal/files/usr/lib/opensocks/launcher.sh" "$minimal_data/usr/lib/opensocks/launcher.sh"
 sed \
+	-e "s|@FEED_BASE@|$FEED_BASE|g" \
+	-e "s|@FEED_KEY_FP@|$key_fingerprint|g" \
+	"$ROOT/openwrt/opensocks-minimal/files/usr/lib/opensocks/launcher.sh" > "$minimal_data/usr/lib/opensocks/launcher.sh"
+sed \
+	-e "s|@FEED_BASE@|$FEED_BASE|g" \
+	-e "s|@BINARY_URL@|$default_url|g" \
 	-e "s|@BINARY_SHA256@|$default_sha|g" \
 	-e "s|@BINARY_NAME@|$default_gz|g" \
 	"$ROOT/openwrt/opensocks-minimal/files/etc/config/opensocks" > "$minimal_data/etc/config/opensocks"
@@ -259,22 +338,17 @@ for ipk in "$OUT"/*.ipk; do
 	name="$(basename "$ipk")"
 	ipk_sha="$(shasum -a 256 "$ipk" | awk '{print $1}')"
 	tar -xOzf "$ipk" control.tar.gz | tar -xzO ./control >> "$OUT/Packages"
-	printf 'Filename: by-sha/%s/%s\nSize: %s\nSHA256sum: %s\n\n' "$ipk_sha" "$name" \
+	if [ "$FEED_LAYOUT" = "flat" ]; then
+		pkg_filename="$name"
+	else
+		pkg_filename="by-sha/$ipk_sha/$name"
+	fi
+	printf 'Filename: %s\nSize: %s\nSHA256sum: %s\n\n' "$pkg_filename" \
 		"$(wc -c < "$ipk" | tr -d ' ')" "$ipk_sha" >> "$OUT/Packages"
 done
 gzip -9c "$OUT/Packages" > "$OUT/Packages.gz"
 
-USIGN_BIN="${USIGN:-usign}"
-SIGNING_KEY="${OPKG_SIGNING_KEY_FILE:-}"
-PUBLIC_KEY="${OPKG_PUBLIC_KEY_FILE:-}"
 if [ -n "$SIGNING_KEY" ]; then
-	[ -f "$SIGNING_KEY" ] || { printf 'Signing key not found: %s\n' "$SIGNING_KEY" >&2; exit 1; }
-	[ -f "$PUBLIC_KEY" ] || { printf 'Public key not found: %s\n' "$PUBLIC_KEY" >&2; exit 1; }
-	command -v "$USIGN_BIN" >/dev/null 2>&1 || [ -x "$USIGN_BIN" ] || {
-		printf 'usign executable not found: %s\n' "$USIGN_BIN" >&2
-		exit 1
-	}
-	key_fingerprint="$($USIGN_BIN -F -p "$PUBLIC_KEY")"
 	cp "$PUBLIC_KEY" "$OUT/$key_fingerprint"
 	"$USIGN_BIN" -S -m "$OUT/Packages" -s "$SIGNING_KEY" -x "$OUT/Packages.sig"
 	"$USIGN_BIN" -V -m "$OUT/Packages" -p "$PUBLIC_KEY" -x "$OUT/Packages.sig"

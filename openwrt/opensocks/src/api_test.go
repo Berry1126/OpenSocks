@@ -74,3 +74,21 @@ func TestAuthenticatedRequestStopsAfterTwoAttempts(t *testing.T) {
 		t.Fatalf("request count = %d, want 2", got)
 	}
 }
+
+func TestDoParsesSessionCookieFromMultipleSetCookieHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "OTHER=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Path=/")
+		w.Header().Add("Set-Cookie", sessionCookie+"=abc123token; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Path=/; HttpOnly")
+		_, _ = w.Write([]byte(`{"lines":[]}`))
+	}))
+	defer server.Close()
+
+	client := newAPIClient(server.URL)
+	if _, err := client.getLines(); err != nil {
+		t.Fatalf("getLines returned error: %v", err)
+	}
+	_, gotCookie := client.authValues()
+	if gotCookie != "abc123token" {
+		t.Fatalf("cookie = %q, want abc123token", gotCookie)
+	}
+}

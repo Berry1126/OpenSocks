@@ -24,16 +24,14 @@ OpenSocks is an open-source OpenWrt client for the Transocks China return-route 
 
 ## Installation
 
-Using the opkg repository is recommended:
+Download IPKs directly from [GitHub Releases](https://github.com/Berry1126/OpenSocks/releases/latest) or build your own release artifacts with `./tools/build-release.sh`:
 
 ```sh
-wget -O /etc/opkg/keys/d24a5e234001294c https://rel.n4t.su/opkg/d24a5e234001294c
-echo 'src/gz opensocks https://rel.n4t.su/opkg' >> /etc/opkg/customfeeds.conf
 opkg update
-opkg install opensocks-minimal luci-app-opensocks
+opkg install ./opensocks_<version>_<arch>.ipk ./luci-app-opensocks_<version>_all.ipk
+# Or minimal launcher + LuCI
+opkg install ./opensocks-minimal_<version>_all.ipk ./luci-app-opensocks_<version>_all.ipk
 ```
-
-You can also download IPKs from [GitHub Releases](https://github.com/NarYuki/OpenSocks/releases/latest) and install them directly. Full installation, login, feature, and mobile-pairing documentation:
 
 Full packages are published for multiple CPU architectures (for example `mipsel_24kc`, `aarch64_cortex-a53`, and `aarch64_cortex-a53_neon-vfpv4`). `opensocks-minimal` remains architecture `all` and selects the matching daemon binary from `uname -m`.
 
@@ -42,7 +40,7 @@ Full packages are published for multiple CPU architectures (for example `mipsel_
 - [中文 Wiki](https://github.com/NarYuki/OpenSocks/wiki)
 - [日本語 Wiki](https://github.com/NarYuki/OpenSocks/wiki/Home-ja)
 
-Mobile app: download the Android APK from the [latest release](https://github.com/NarYuki/OpenSocks/releases/latest), or install the iOS app through [TestFlight](https://testflight.apple.com/join/eT82PtM1).
+Mobile app: download the Android APK from the [latest release](https://github.com/Berry1126/OpenSocks/releases/latest), or install the iOS app through [TestFlight](https://testflight.apple.com/join/eT82PtM1).
 
 ## Development checks
 

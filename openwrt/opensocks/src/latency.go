@@ -30,17 +30,22 @@ func lineTarget(ln line) string {
 	return strings.TrimSpace(ln.Domain)
 }
 
+func latencyCacheKey(target string, port int) string {
+	return fmt.Sprintf("%s:%d", target, port)
+}
+
 func pingTarget(target string, port int) latencyResult {
 	if target == "" {
 		return latencyResult{MeasuredAt: time.Now()}
 	}
+	cacheKey := latencyCacheKey(target, port)
 	latencyMu.Lock()
 	for key, cached := range latencyCache {
 		if time.Since(cached.MeasuredAt) > 10*time.Minute {
 			delete(latencyCache, key)
 		}
 	}
-	if cached, ok := latencyCache[target]; ok && time.Since(cached.MeasuredAt) < 60*time.Second {
+	if cached, ok := latencyCache[cacheKey]; ok && time.Since(cached.MeasuredAt) < 60*time.Second {
 		latencyMu.Unlock()
 		return cached
 	}
@@ -56,7 +61,7 @@ func pingTarget(target string, port int) latencyResult {
 			result.Reachable = true
 		}
 		latencyMu.Lock()
-		latencyCache[target] = result
+		latencyCache[cacheKey] = result
 		latencyMu.Unlock()
 		return result
 	}
@@ -67,7 +72,7 @@ func pingTarget(target string, port int) latencyResult {
 		}
 	}
 	latencyMu.Lock()
-	latencyCache[target] = result
+	latencyCache[cacheKey] = result
 	latencyMu.Unlock()
 	return result
 }

@@ -34,3 +34,30 @@ func attachDNSResponseFilter(fd int) error {
 	}
 	return nil
 }
+
+func openDNSPacketSocket(device string) (int, error) {
+	const (
+		afPacket       = 17
+		ethPIP         = 0x0800
+		soBindToDevice = 25
+	)
+	fd, err := syscall.Socket(afPacket, syscall.SOCK_RAW, int(htons(ethPIP)))
+	if err != nil {
+		return -1, err
+	}
+	_ = syscall.SetsockoptString(fd, syscall.SOL_SOCKET, soBindToDevice, device)
+	if err := attachDNSResponseFilter(fd); err != nil {
+		_ = syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func recvDNSPacket(fd int, buf []byte) (int, error) {
+	n, _, err := syscall.Recvfrom(fd, buf, 0)
+	return n, err
+}
+
+func closeDNSPacketSocket(fd int) {
+	_ = syscall.Close(fd)
+}

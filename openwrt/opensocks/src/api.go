@@ -51,15 +51,24 @@ func newAPIClientForSlot(domain string, slot int) *apiClient {
 	return &apiClient{
 		domain:     strings.TrimRight(domain, "/"),
 		deviceSlot: slot,
-		http: &http.Client{Timeout: 25 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" && !isLoopbackHost(req.URL.Hostname()) {
-				return fmt.Errorf("refusing insecure API redirect")
-			}
-			if len(via) >= 5 {
-				return fmt.Errorf("too many API redirects")
-			}
-			return nil
-		}},
+		http: &http.Client{
+			Timeout: 25 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        8,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     60 * time.Second,
+				ForceAttemptHTTP2:   true,
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if req.URL.Scheme != "https" && !isLoopbackHost(req.URL.Hostname()) {
+					return fmt.Errorf("refusing insecure API redirect")
+				}
+				if len(via) >= 5 {
+					return fmt.Errorf("too many API redirects")
+				}
+				return nil
+			},
+		},
 		sleep: time.Sleep,
 	}
 }
@@ -344,11 +353,12 @@ func (c *apiClient) do(method, path string, body any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sc := resp.Header.Get("Set-Cookie"); sc != "" {
-		if v := extractCookie(sc, sessionCookie); v != "" {
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == sessionCookie && cookie.Value != "" {
 			c.stateMu.Lock()
-			c.cookie = v
+			c.cookie = cookie.Value
 			c.stateMu.Unlock()
+			break
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -375,20 +385,6 @@ func (c *apiClient) doAuthenticated(method, path string, body any) ([]byte, erro
 		logf("authentication not ready; retrying %s %s in %s (%d/%d)", method, logPath, delay, attempt+2, attempts)
 		c.sleep(delay)
 	}
-}
-
-func extractCookie(setCookieHeader, name string) string {
-	for _, part := range strings.Split(setCookieHeader, ",") {
-		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, name+"=") {
-			v := part[len(name)+1:]
-			if i := strings.IndexByte(v, ';'); i >= 0 {
-				v = v[:i]
-			}
-			return v
-		}
-	}
-	return ""
 }
 
 // checkEnvelope rejects responses with an error envelope.

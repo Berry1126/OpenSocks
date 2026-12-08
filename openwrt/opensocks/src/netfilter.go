@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,33 +22,14 @@ import (
 // receives only TCP flows selected by this nftables chain. Smart mode uses a
 // compact CIDR list instead of loading a MaxMind database into a large engine.
 
-const chinaRoutesURL = "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt"
-const chinaRoutesSHA256 = "1e855b2493221becffe6261c97efce005f2cea65bf506e3c6ca1687d7e7551ad"
 const dynamicRouteTimeout = "30m"
 
-// Honor of Kings receives some battle-server addresses directly from its
-// control channel instead of resolving a game hostname. Those endpoints sit
-// outside the mainland allocation list, so DNS and GeoIP classification alone
-// cannot route or account for the match traffic.
-var honorOfKingsDirectCIDRs = []string{
-	"43.129.0.0/16",
-	"43.154.0.0/16",
-}
-
-// Redirect ordinary DNS to the router and prevent well-known encrypted DNS
-// endpoints from hiding the destination names that Smart mode needs to learn.
-// Connections are rejected instead of dropped so clients immediately fall
-// back to the router resolver without waiting for a timeout.
-var publicEncryptedDNS4 = []string{
-	"1.0.0.1/32", "1.1.1.1/32",
-	"8.8.4.4/32", "8.8.8.8/32",
-	"9.9.9.9/32", "149.112.112.112/32",
-	"45.90.28.0/24", "45.90.30.0/24",
-	"76.76.2.0/24", "76.76.10.0/24",
-	"77.88.8.0/24", "94.140.14.0/24", "94.140.15.0/24",
-	"185.228.168.0/24", "185.228.169.0/24",
-	"208.67.220.0/24", "208.67.222.0/24",
-}
+// Initialized from default_rules.json and refreshed dynamically via rules.go.
+var (
+	honorOfKingsDirectCIDRs []string
+	publicEncryptedDNS4     []string
+	chinaServiceGroups      []serviceGroup
+)
 
 // Startup recovery, explicit connect and the routing watchdog may converge at
 // the same time. Serialize complete table replacement so nft never appends a
@@ -69,13 +51,18 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	var cidrs []string
 	var domainIPs []string
 	serviceIPs := map[string][]string{}
+	var groups []serviceGroup
 	if mode != "global" {
+		refreshRoutingRules(cfg)
+		groups = currentServiceGroups()
 		var err error
-		cidrs, err = loadChinaRoutes()
+		cidrs, err = loadChinaRoutes(cfg)
 		if err != nil {
 			return err
 		}
 		domainIPs, serviceIPs = cachedRoutingIPs(cfg)
+	} else {
+		groups = currentServiceGroups()
 	}
 
 	var script strings.Builder
@@ -93,7 +80,7 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	if len(proxyIPs) > 0 {
 		writeIPv4Set(&script, "proxy_servers4", proxyIPs)
 	}
-	for _, group := range chinaServiceGroups {
+	for _, group := range groups {
 		script.WriteString(" counter svc_" + group.Name + "_up {}\n counter svc_" + group.Name + "_down {}\n")
 	}
 	script.WriteString(" counter svc_other_china_up {}\n counter svc_other_china_down {}\n")
@@ -120,9 +107,9 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		script.WriteString(" }\n")
 		writeIPv4Set(&script, "include4", validCIDRs(cfg.IncludeCIDRs))
 		writeIPv4Set(&script, "exclude4", validCIDRs(cfg.ExcludeCIDRs))
-		writeIPv4Set(&script, "svc_honor_direct4", honorOfKingsDirectCIDRs)
-		writeIPv4Set(&script, "encrypted_dns4", publicEncryptedDNS4)
-		for _, group := range chinaServiceGroups {
+		writeIPv4Set(&script, "svc_honor_direct4", currentHonorOfKingsDirectCIDRs())
+		writeIPv4Set(&script, "encrypted_dns4", currentPublicEncryptedDNS4())
+		for _, group := range groups {
 			writeDynamicIPv4Set(&script, "svc_"+group.Name+"4", serviceIPs[group.Name])
 		}
 	}
@@ -137,8 +124,9 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		script.WriteString("  iifname \"" + lan + "\" ip daddr @encrypted_dns4 meta l4proto { tcp, udp } th dport 443 counter reject\n")
 		script.WriteString(" }\n")
 	}
+	lan := detectLANDevice()
 	script.WriteString(" chain prerouting { type nat hook prerouting priority dstnat - 1; policy accept;\n")
-	script.WriteString("  iifname != \"" + detectLANDevice() + "\" return\n")
+	script.WriteString("  iifname != \"" + lan + "\" return\n")
 	script.WriteString("  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return\n")
 	if len(proxyIPs) > 0 {
 		script.WriteString("  ip daddr @proxy_servers4 return\n")
@@ -156,7 +144,7 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	// ss-redir receives UDP through TPROXY. 王者荣耀 uses UDP for PVP, so
 	// redirecting TCP alone leaves the actual match outside the China route.
 	script.WriteString(" chain prerouting_udp { type filter hook prerouting priority mangle; policy accept;\n")
-	script.WriteString("  iifname != \"" + detectLANDevice() + "\" return\n")
+	script.WriteString("  iifname != \"" + lan + "\" return\n")
 	script.WriteString("  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return\n")
 	if len(proxyIPs) > 0 {
 		script.WriteString("  ip daddr @proxy_servers4 return\n")
@@ -173,14 +161,13 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	script.WriteString(" }\n")
 	if mode != "global" {
 		script.WriteString(" chain force_china_tcp { type filter hook forward priority filter - 1; policy accept;\n")
-		script.WriteString("  iifname \"" + detectLANDevice() + "\" ip daddr @domain4 udp dport 443 counter reject\n")
-		script.WriteString("  iifname \"" + detectLANDevice() + "\" ip daddr @cn4 udp dport 443 counter reject\n }\n")
+		script.WriteString("  iifname \"" + lan + "\" ip daddr @domain4 udp dport 443 counter reject\n")
+		script.WriteString("  iifname \"" + lan + "\" ip daddr @cn4 udp dport 443 counter reject\n }\n")
 	}
 	if mode != "global" {
-		lan := detectLANDevice()
 		script.WriteString(" chain service_up { type filter hook input priority filter - 3; policy accept;\n")
 		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name svc_honor_of_kings_up return\n")
-		for _, group := range chinaServiceGroups {
+		for _, group := range groups {
 			script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @svc_" + group.Name + "4 counter name svc_" + group.Name + "_up return\n")
 		}
 		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @domain4 counter name svc_other_china_up return\n")
@@ -188,7 +175,7 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @cn4 counter name svc_other_china_up\n")
 		script.WriteString("}\n chain service_down { type filter hook output priority filter - 3; policy accept;\n")
 		script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name svc_honor_of_kings_down return\n")
-		for _, group := range chinaServiceGroups {
+		for _, group := range groups {
 			script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @svc_" + group.Name + "4 counter name svc_" + group.Name + "_down return\n")
 		}
 		script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @domain4 counter name svc_other_china_down return\n")
@@ -213,59 +200,38 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		return fmt.Errorf("nftables setup failed: %w (%s)", err, truncate(string(out), 500))
 	}
 	rememberDynamicElements("domain4", domainIPs)
-	for _, group := range chinaServiceGroups {
+	for _, group := range groups {
 		rememberDynamicElements("svc_"+group.Name+"4", serviceIPs[group.Name])
 	}
+	setIntegrationAppliedCache(true)
 	return nil
 }
 
-var proxyDomainHosts = cnDomainSuffixes
-
-type serviceGroup struct {
-	Name    string
-	Domains []string
-}
-
-var chinaServiceGroups = []serviceGroup{
-	{"honor_of_kings", []string{"pvp.qq.com", "game.gtimg.cn", "dlied5.qq.com", "ossweb-img.qq.com", "sqimg.qq.com", "msdk.qq.com", "gcloud.qq.com", "tpns.tencent.com", "bugly.qq.com"}},
-	{"bilibili", []string{"bilibili.com", "biliapi.com", "biliapi.net", "bilivideo.com", "bilivideo.cn", "bilicdn1.com", "bilicdn2.com", "hdslb.com", "b23.tv", "biligame.com", "acgvideo.com", "upos-hz-mirrorakam.akamaized.net"}},
-	{"baidu", []string{"baidu.com", "www.baidu.com", "m.baidu.com", "map.baidu.com", "hao123.com", "bdstatic.com", "bdimg.com", "bcebos.com", "baidubce.com", "baiducontent.com", "baidupcs.com"}},
-	{"qq_wechat", []string{"qq.com", "gtimg.com", "gtimg.cn", "qpic.cn", "qlogo.cn", "qzone.com", "qqmail.com", "foxmail.com", "tencent.com", "myqcloud.com", "qcloud.com", "qcloudimg.com", "weixin.qq.com", "weixin.com", "wechat.com", "wechatinc.com", "weixinbridge.com", "wechatpay.com", "tenpay.com", "wxapp.tc.qq.com"}},
-	{"alipay_alibaba", []string{"alipay.com", "alipayobjects.com", "alipaydev.com", "antfin.com", "antgroup.com", "taobao.com", "tmall.com", "1688.com", "etao.com", "alicdn.com", "alibaba.com", "aliyun.com", "aliyuncs.com", "alibabacloud.com", "mmstat.com", "tanx.com", "kunlunaq.com", "kunlungr.com"}},
-	{"games", []string{"mihoyo.com", "mhyurl.cn", "hoyolab.com", "yuanshen.com", "bh3.com", "benghuai.com", "game.qq.com", "ieg.com", "wegame.com.cn", "dnf.qq.com", "lol.qq.com", "pvp.qq.com", "neteasegames.com", "163yun.com", "xyq.163.com", "mc.163.com", "wanmei.com", "perfectworld.com.cn", "changyou.com", "cy.com", "shengqugames.com", "sdo.com", "biligame.com", "4399.com", "7k7k.com", "9game.cn"}},
-	{"video_music", []string{"iqiyi.com", "iqiyipic.com", "qiyi.com", "71.am", "youku.com", "youkucdn.com", "tudou.com", "qqvideo.com", "mgtv.com", "hunantv.com", "music.163.com", "126.net", "qqmusic.com", "tencentmusic.com", "kugou.com", "kuwo.cn", "douyu.com", "douyucdn.cn", "huya.com"}},
-	{"social", []string{"weibo.com", "weibo.cn", "sina.com.cn", "sinaimg.cn", "zhihu.com", "zhimg.com", "xiaohongshu.com", "xhscdn.com", "douyin.com", "douyincdn.com", "kuaishou.com", "kuaishoucdn.com", "douban.com", "doubanio.com", "acfun.cn", "acfun.com"}},
-	{"shopping", []string{"jd.com", "jdcdn.com", "360buyimg.com", "pinduoduo.com", "yangkeduo.com", "meituan.com", "dianping.com", "ele.me", "kaola.com", "suning.com"}},
-	{"banking", []string{"unionpay.com", "95516.com", "cmbchina.com", "icbc.com.cn", "ccb.com", "abchina.com", "bankcomm.com", "boc.cn"}},
-	{"travel", []string{"12306.cn", "ctrip.com", "qunar.com", "fliggy.com"}},
-	{"maps_news", []string{"amap.com", "autonavi.com", "people.com.cn", "xinhuanet.com", "chinanews.com", "thepaper.cn", "ifeng.com"}},
-	{"speedtest_cn", []string{"speedtest.cn", "www.speedtest.cn", "m.speedtest.cn", "bm.speedtest.cn", "b.speedtest.cn"}},
-}
-
-var legacyProxyDomainHosts = []string{
-	"bilibili.com", "www.bilibili.com", "api.bilibili.com", "passport.bilibili.com",
-	"space.bilibili.com", "live.bilibili.com", "api.live.bilibili.com", "bangumi.bilibili.com",
-	"app.bilibili.com", "i.w.bilicdn1.com", "a.w.bilicdn1.com", "upos-sz-mirrorali.bilivideo.com",
-	"iqiyi.com", "www.iqiyi.com", "api.iqiyi.com", "youku.com", "www.youku.com",
-	"v.qq.com", "video.qq.com", "music.163.com", "y.qq.com", "mgtv.com", "douyin.com",
-	"weibo.com", "www.weibo.com", "zhihu.com", "www.zhihu.com", "xiaohongshu.com",
-	"taobao.com", "www.taobao.com", "tmall.com", "jd.com", "baidu.com", "www.baidu.com",
-}
-
-func resolveProxyDomains(cfg *settings) []string {
-	hosts := append([]string{}, proxyDomainHosts...)
-	hosts = append(hosts, legacyProxyDomainHosts...)
-	hosts = append(hosts, splitConfigValues(cfg.IncludeDomains)...)
-	excluded := map[string]bool{}
-	for _, d := range splitConfigValues(cfg.ExcludeDomains) {
-		excluded[strings.ToLower(d)] = true
+func resolveHostIPMap(hosts []string) map[string][]string {
+	unique := make([]string, 0, len(hosts))
+	seenHost := make(map[string]bool, len(hosts))
+	for _, host := range hosts {
+		h := strings.ToLower(strings.TrimSpace(host))
+		if h == "" || seenHost[h] {
+			continue
+		}
+		seenHost[h] = true
+		unique = append(unique, h)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	jobs := make(chan string)
-	results := make(chan string, len(hosts)*4)
+	type resolved struct {
+		host string
+		ips  []string
+	}
+	results := make(chan resolved, len(unique))
+	workers := 16
+	if len(unique) < workers {
+		workers = len(unique)
+	}
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -274,50 +240,50 @@ func resolveProxyDomains(cfg *settings) []string {
 				if err != nil {
 					continue
 				}
+				var v4 []string
 				for _, ip := range ips {
 					if ip.To4() != nil {
-						results <- ip.String()
+						v4 = append(v4, ip.String())
 					}
+				}
+				if len(v4) > 0 {
+					results <- resolved{host: host, ips: v4}
 				}
 			}
 		}()
 	}
 	go func() {
-		for _, host := range hosts {
-			if excluded[strings.ToLower(host)] {
-				continue
-			}
+		for _, host := range unique {
 			jobs <- host
 		}
 		close(jobs)
 		wg.Wait()
 		close(results)
 	}()
-	seen := map[string]bool{}
-	for ip := range results {
-		seen[ip] = true
+	out := make(map[string][]string, len(unique))
+	for item := range results {
+		out[item.host] = item.ips
 	}
-	out := make([]string, 0, len(seen))
-	for ip := range seen {
-		out = append(out, ip)
-	}
-	sort.Strings(out)
 	return out
 }
 
-func resolveHosts(hosts []string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	seen := map[string]bool{}
+func resolveProxyDomains(cfg *settings) []string {
+	excluded := splitConfigValues(cfg.ExcludeDomains)
+	hosts := splitConfigValues(cfg.IncludeDomains)
+	for _, group := range currentServiceGroups() {
+		hosts = append(hosts, group.Domains...)
+	}
+	filtered := make([]string, 0, len(hosts))
 	for _, host := range hosts {
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
-		if err != nil {
-			continue
+		if !domainMatchesAny(host, excluded) {
+			filtered = append(filtered, host)
 		}
+	}
+	resolved := resolveHostIPMap(filtered)
+	seen := make(map[string]bool, len(resolved)*2)
+	for _, ips := range resolved {
 		for _, ip := range ips {
-			if ip.To4() != nil {
-				seen[ip.String()] = true
-			}
+			seen[ip] = true
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -337,33 +303,69 @@ var routingIPCache struct {
 }
 
 // cachedRoutingIPs keeps server switching cheap. Domain classification does
-// not depend on the selected proxy server, so resolving hundreds of service
-// hosts again on every switch only creates latency and memory pressure.
+// not depend on the selected proxy server, so resolving service and include
+// hosts once per cache window avoids startup latency and memory spikes.
+// Large external China domain lists are matched dynamically via dns_observer.
 func cachedRoutingIPs(cfg *settings) ([]string, map[string][]string) {
-	key := cfg.IncludeDomains + "\x00" + cfg.ExcludeDomains
+	groups := currentServiceGroups()
+	key := cfg.IncludeDomains + "\x00" + cfg.ExcludeDomains + "\x00" + cfg.RulesFile
 	routingIPCache.Lock()
 	defer routingIPCache.Unlock()
-	if routingIPCache.key == key && len(routingIPCache.domains) > 0 && time.Since(routingIPCache.at) < 10*time.Minute {
+	if routingIPCache.key == key && (len(routingIPCache.domains) > 0 || len(groups) == 0) && time.Since(routingIPCache.at) < 10*time.Minute {
 		return append([]string(nil), routingIPCache.domains...), cloneServiceIPs(routingIPCache.services)
 	}
 
-	services := make(map[string][]string, len(chinaServiceGroups))
-	var domains []string
-	var serviceMu sync.Mutex
-	var wg sync.WaitGroup
-	wg.Add(1 + len(chinaServiceGroups))
-	go func() { defer wg.Done(); domains = resolveProxyDomains(cfg) }()
-	for _, group := range chinaServiceGroups {
-		group := group
-		go func() {
-			defer wg.Done()
-			ips := resolveHosts(group.Domains)
-			serviceMu.Lock()
-			services[group.Name] = ips
-			serviceMu.Unlock()
-		}()
+	excluded := splitConfigValues(cfg.ExcludeDomains)
+	allHosts := make([]string, 0, 192)
+	domainHosts := make([]string, 0, 192)
+	for _, h := range splitConfigValues(cfg.IncludeDomains) {
+		if !domainMatchesAny(h, excluded) {
+			domainHosts = append(domainHosts, h)
+			allHosts = append(allHosts, h)
+		}
 	}
-	wg.Wait()
+	groupHosts := make(map[string][]string, len(groups))
+	for _, group := range groups {
+		filtered := make([]string, 0, len(group.Domains))
+		for _, host := range group.Domains {
+			if !domainMatchesAny(host, excluded) {
+				filtered = append(filtered, host)
+				domainHosts = append(domainHosts, host)
+				allHosts = append(allHosts, host)
+			}
+		}
+		groupHosts[group.Name] = filtered
+	}
+
+	resolved := resolveHostIPMap(allHosts)
+
+	domainSeen := make(map[string]bool, len(resolved)*2)
+	for _, host := range domainHosts {
+		for _, ip := range resolved[strings.ToLower(strings.TrimSpace(host))] {
+			domainSeen[ip] = true
+		}
+	}
+	domains := make([]string, 0, len(domainSeen))
+	for ip := range domainSeen {
+		domains = append(domains, ip)
+	}
+	sort.Strings(domains)
+
+	services := make(map[string][]string, len(groups))
+	for _, group := range groups {
+		svcSeen := map[string]bool{}
+		for _, host := range groupHosts[group.Name] {
+			for _, ip := range resolved[strings.ToLower(strings.TrimSpace(host))] {
+				svcSeen[ip] = true
+			}
+		}
+		ips := make([]string, 0, len(svcSeen))
+		for ip := range svcSeen {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+		services[group.Name] = ips
+	}
 
 	// Shared CDN addresses may legitimately serve multiple products. Preserve
 	// every association; ordered nft rules select one group per connection.
@@ -388,7 +390,7 @@ func refreshDomainRoutes() {
 		return
 	}
 	sets := map[string][]string{"domain4": ips}
-	for _, group := range chinaServiceGroups {
+	for _, group := range currentServiceGroups() {
 		if values := services[group.Name]; len(values) > 0 {
 			sets["svc_"+group.Name+"4"] = values
 		}
@@ -467,6 +469,24 @@ func writeDynamicIPv4Set(script *strings.Builder, name string, values []string) 
 	script.WriteString(" }\n")
 }
 
+func domainMatchesPattern(host, pattern string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	p := strings.Trim(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	if h == "" || p == "" {
+		return false
+	}
+	return h == p || strings.HasSuffix(h, "."+p)
+}
+
+func domainMatchesAny(host string, patterns []string) bool {
+	for _, pattern := range patterns {
+		if domainMatchesPattern(host, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
 func splitConfigValues(value string) []string {
 	return strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' ' || r == '\t' })
 }
@@ -489,21 +509,82 @@ func writeIPv4Set(script *strings.Builder, name string, cidrs []string) {
 	script.WriteString(" }\n")
 }
 
+var integrationStateCache struct {
+	sync.Mutex
+	applied bool
+	at      time.Time
+}
+
+func setIntegrationAppliedCache(applied bool) {
+	integrationStateCache.Lock()
+	integrationStateCache.applied = applied
+	integrationStateCache.at = time.Now()
+	integrationStateCache.Unlock()
+}
+
 func networkIntegrationState() (string, bool) {
 	device := detectLANDevice()
+	integrationStateCache.Lock()
+	if !integrationStateCache.at.IsZero() && time.Since(integrationStateCache.at) < 3*time.Second {
+		applied := integrationStateCache.applied
+		integrationStateCache.Unlock()
+		return device, applied
+	}
+	integrationStateCache.Unlock()
 	err := exec.Command("nft", "list", "chain", "inet", "opensocks", "prerouting").Run()
-	return device, err == nil
+	applied := err == nil
+	setIntegrationAppliedCache(applied)
+	return device, applied
+}
+
+var lanDeviceCache struct {
+	sync.Mutex
+	device  string
+	hasStat bool
+	modTime time.Time
+	size    int64
+	at      time.Time
 }
 
 func detectLANDevice() string {
+	var statMod time.Time
+	var statSize int64
+	hasStat := false
+	if info, err := os.Stat("/etc/config/network"); err == nil {
+		statMod, statSize, hasStat = info.ModTime(), info.Size(), true
+	}
+	lanDeviceCache.Lock()
+	if lanDeviceCache.device != "" {
+		if hasStat && lanDeviceCache.hasStat && lanDeviceCache.modTime.Equal(statMod) && lanDeviceCache.size == statSize {
+			dev := lanDeviceCache.device
+			lanDeviceCache.Unlock()
+			return dev
+		}
+		if !hasStat && time.Since(lanDeviceCache.at) < 30*time.Second {
+			dev := lanDeviceCache.device
+			lanDeviceCache.Unlock()
+			return dev
+		}
+	}
+	lanDeviceCache.Unlock()
+
+	device := "br-lan"
 	for _, key := range []string{"network.lan.device", "network.lan.ifname"} {
 		if out, err := exec.Command("uci", "-q", "get", key).Output(); err == nil {
 			if value := strings.TrimSpace(string(out)); value != "" && !strings.ContainsAny(value, " \t\n\";{}") {
-				return value
+				device = value
+				break
 			}
 		}
 	}
-	return "br-lan"
+	lanDeviceCache.Lock()
+	lanDeviceCache.device = device
+	lanDeviceCache.hasStat = hasStat
+	lanDeviceCache.modTime = statMod
+	lanDeviceCache.size = statSize
+	lanDeviceCache.at = time.Now()
+	lanDeviceCache.Unlock()
+	return device
 }
 
 func teardownRedirect() {
@@ -515,6 +596,7 @@ func teardownRedirect() {
 func teardownRedirectLocked() {
 	exec.Command("nft", "delete", "table", "inet", "opensocks").Run()
 	teardownTPROXYRoute()
+	setIntegrationAppliedCache(false)
 }
 
 func setupTPROXYRoute() error {
@@ -550,17 +632,33 @@ func resolveIPv4(host string) string {
 	return ""
 }
 
-func loadChinaRoutes() ([]string, error) {
-	path := filepath.Join(engineDir, "china_ip_list.txt")
-	if !verifiedFile(path, chinaRoutesSHA256) {
-		_ = os.Remove(path)
-		if err := download(chinaRoutesURL, path); err != nil {
-			return nil, fmt.Errorf("China route download failed: %w", err)
-		}
+func loadChinaRoutes(cfg *settings) ([]string, error) {
+	routeURL := strings.TrimSpace(cfg.ChinaRoutesURL)
+	u, err := url.Parse(routeURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && !isLoopbackHost(u.Hostname())) {
+		return nil, fmt.Errorf("invalid China route URL %q", routeURL)
 	}
-	if !verifiedFile(path, chinaRoutesSHA256) {
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("China route signature hash mismatch")
+	expectedHash := strings.ToLower(strings.TrimSpace(cfg.ChinaRoutesSHA256))
+	path := filepath.Join(engineDir, "china_ip_list.txt")
+	if expectedHash != "" {
+		if !verifiedFile(path, expectedHash) {
+			_ = os.Remove(path)
+			if err := download(routeURL, path); err != nil {
+				return nil, fmt.Errorf("China route download failed: %w", err)
+			}
+		}
+		if !verifiedFile(path, expectedHash) {
+			_ = os.Remove(path)
+			return nil, fmt.Errorf("China route signature hash mismatch")
+		}
+	} else {
+		info, statErr := os.Stat(path)
+		if statErr != nil || info.Size() == 0 {
+			_ = os.Remove(path)
+			if err := download(routeURL, path); err != nil {
+				return nil, fmt.Errorf("China route download failed: %w", err)
+			}
+		}
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -569,8 +667,8 @@ func loadChinaRoutes() ([]string, error) {
 	lines := strings.Fields(string(b))
 	cidrs := make([]string, 0, len(lines))
 	for _, value := range lines {
-		if _, _, err := net.ParseCIDR(value); err == nil {
-			cidrs = append(cidrs, value)
+		if ip, network, err := net.ParseCIDR(value); err == nil && ip.To4() != nil {
+			cidrs = append(cidrs, network.String())
 		}
 	}
 	if len(cidrs) == 0 {

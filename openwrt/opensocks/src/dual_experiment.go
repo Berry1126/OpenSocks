@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+func isRetryableLoginConflict(err error) bool {
+	return isAPIErrorCode(err, 20013) || (err != nil && strings.Contains(err.Error(), "\"code\":20013"))
+}
+
 func prepareTripleSpeedSession() error {
 	creds, err := loadCredentials()
 	if err != nil {
@@ -28,7 +32,7 @@ func prepareTripleSpeedSession() error {
 	var token string
 	for attempt := 0; attempt < 3; attempt++ {
 		token, err = client.login(login)
-		if err == nil || !strings.Contains(err.Error(), "code\":20013") {
+		if !isRetryableLoginConflict(err) {
 			break
 		}
 		time.Sleep(time.Second)
@@ -251,7 +255,7 @@ func (c *controller) connectMultiLine(ln *line, request connectRequest, switchin
 	}
 	// The primary slot becomes the controller session; the secondary remains
 	// isolated in its own client and root-only session file.
-	c.api = clients[0]
+	c.setAPIClient(clients[0])
 	if err := saveSession(tokens[0]); err != nil {
 		logf("could not persist primary dual session: %v", err)
 	}
@@ -316,7 +320,7 @@ func issueConnections(domain string, lineIDs []int, request connectRequest) ([]*
 			defer wg.Done()
 			for attempt := 0; attempt < 3; attempt++ {
 				tokens[index], errs[index] = api.login(login)
-				if errs[index] == nil || !strings.Contains(errs[index].Error(), "code\":20013") {
+				if !isRetryableLoginConflict(errs[index]) {
 					break
 				}
 				time.Sleep(time.Duration(750+index*250) * time.Millisecond)
@@ -388,7 +392,7 @@ func runDualSessionProbe() error {
 			defer wg.Done()
 			for attempt := 0; attempt < 3; attempt++ {
 				tokens[index], errs[index] = api.login(login)
-				if errs[index] == nil || !strings.Contains(errs[index].Error(), "code\":20013") {
+				if !isRetryableLoginConflict(errs[index]) {
 					break
 				}
 				time.Sleep(time.Duration(750+index*250) * time.Millisecond)

@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestDistinctProbeLines(t *testing.T) {
 	oldAccount := savedAcc
@@ -37,5 +40,20 @@ func TestSessionLineIDsAllowIndependentServers(t *testing.T) {
 	}
 	if dual := sessionLineIDs(1495, cfg, 2); len(dual) != 2 || dual[1] != 321 {
 		t.Fatalf("dual lines = %v", dual)
+	}
+}
+
+func TestIsRetryableLoginConflict(t *testing.T) {
+	if !isRetryableLoginConflict(&apiError{Code: 20013, Message: "conflict"}) {
+		t.Fatal("expected apiError 20013 to be retryable")
+	}
+	if !isRetryableLoginConflict(fmt.Errorf(`api error: HTTP 400: {"code":20013}`)) {
+		t.Fatal("expected raw JSON code 20013 to be retryable")
+	}
+	if isRetryableLoginConflict(&apiError{Code: 20002, Message: "other"}) {
+		t.Fatal("unexpected retry for code 20002")
+	}
+	if isRetryableLoginConflict(nil) {
+		t.Fatal("unexpected retry for nil error")
 	}
 }

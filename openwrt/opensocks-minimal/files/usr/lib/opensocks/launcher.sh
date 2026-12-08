@@ -4,16 +4,34 @@ set -u
 dir=/tmp/opensocks
 program="$dir/opensocks"
 archive="$dir/opensocks.gz"
-feed="https://rel.n4t.su/opkg"
-feed_key="/etc/opkg/keys/d24a5e234001294c"
+default_feed="@FEED_BASE@"
+default_feed_key_fp="@FEED_KEY_FP@"
+feed="$(uci -q get opensocks.settings.feed_url)"
+[ -n "$feed" ] || feed="$default_feed"
+feed="${feed%/}"
+feed_key="$(uci -q get opensocks.settings.feed_key)"
+if [ -z "$feed_key" ] && [ -n "$default_feed_key_fp" ] && [ "$default_feed_key_fp" != "@FEED_KEY_FP@" ]; then
+	feed_key="/etc/opkg/keys/$default_feed_key_fp"
+fi
+
+read_elf_endian_byte() {
+	if command -v hexdump >/dev/null 2>&1; then
+		hexdump -s 5 -n 1 -e '1/1 "%u"' /bin/busybox 2>/dev/null | tr -d ' \n'
+	elif command -v od >/dev/null 2>&1; then
+		od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' \n'
+	else
+		return 1
+	fi
+}
 
 detect_binary_suffix() {
 	case "$(uname -m)" in
 		mipsel) printf '%s\n' mipsle ;;
 		mips)
 			# Some little-endian OpenWrt kernels report only "mips". Read the
-			# ELF EI_DATA byte instead of guessing the byte order from uname.
-			elf_data="$(od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' ')"
+			# ELF EI_DATA byte via BusyBox hexdump (enabled by default in OpenWrt)
+			# instead of od, which is often omitted in standard BusyBox builds.
+			elf_data="$(read_elf_endian_byte)"
 			case "$elf_data" in
 				1) printf '%s\n' mipsle ;;
 				2) printf '%s\n' mips ;;
@@ -45,9 +63,16 @@ package_field() {
 	' "$dir/Packages"
 }
 
+valid_binary_url() {
+	url_val="$1"
+	sha_val="$2"
+	expected_val="$3"
+	[ "$url_val" = "$feed/by-sha/$sha_val/$expected_val" ] || [ "$url_val" = "$feed/$expected_val" ]
+}
+
 refresh_release_metadata() {
 	command -v usign >/dev/null 2>&1 || return 1
-	[ -s "$feed_key" ] || return 1
+	[ -n "$feed_key" ] && [ -s "$feed_key" ] || return 1
 	suffix="$(detect_binary_suffix)" || return 1
 	rm -f "$dir/Packages.new" "$dir/Packages.sig.new"
 	wget -q -O "$dir/Packages.new" "$feed/Packages" || {
@@ -76,7 +101,7 @@ refresh_release_metadata() {
 	[ ${#new_sha} -eq 64 ] || return 1
 	case "$new_sha" in *[!0-9a-f]*) return 1;; esac
 	expected_name="opensocks-linux-${suffix}.gz"
-	if [ "$new_url" != "$feed/by-sha/$new_sha/$expected_name" ]; then
+	if ! valid_binary_url "$new_url" "$new_sha" "$expected_name"; then
 		return 1
 	fi
 	uci set opensocks.settings.binary_sha256="$new_sha"
@@ -90,7 +115,7 @@ download_and_verify() {
 	sha="$(uci -q get opensocks.settings.binary_sha256)"
 	[ -n "$url" ] && [ ${#sha} -eq 64 ] || return 1
 	case "$sha" in *[!0-9a-f]*) return 1;; esac
-	[ "$url" = "$feed/by-sha/$sha/opensocks-linux-${suffix}.gz" ] || return 1
+	valid_binary_url "$url" "$sha" "opensocks-linux-${suffix}.gz" || return 1
 	rm -f "$archive.part" "$program.new"
 	wget -q -O "$archive.part" "$url" || return 1
 	[ "$(sha256sum "$archive.part" | awk '{print $1}')" = "$sha" ] || return 1
@@ -109,7 +134,7 @@ binary_suffix="$(detect_binary_suffix)" || {
 refresh_release_metadata || true
 configured_sha="$(uci -q get opensocks.settings.binary_sha256)"
 configured_url="$(uci -q get opensocks.settings.binary_url)"
-[ "$configured_url" = "$feed/by-sha/$configured_sha/opensocks-linux-${binary_suffix}.gz" ] || {
+valid_binary_url "$configured_url" "$configured_sha" "opensocks-linux-${binary_suffix}.gz" || {
 	echo "OpenSocks has no verified binary for CPU architecture: $(uname -m)" >&2
 	exit 1
 }

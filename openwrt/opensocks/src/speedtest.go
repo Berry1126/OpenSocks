@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime/debug"
@@ -365,7 +366,14 @@ func runSpeedTestCN(server speedTestCNServer) (*speedTestCNResult, error) {
 	if uploaded == 0 {
 		return nil, fmt.Errorf("SpeedTest.cn upload was rejected")
 	}
-	return &speedTestCNResult{Server: server, PingMS: ping, DownloadMbps: float64(downloaded) * 8 / dd / 1e6, UploadMbps: float64(uploaded) * 8 / ud / 1e6, BytesDownloaded: downloaded, BytesUploaded: uploaded}, nil
+	var downloadMbps, uploadMbps float64
+	if dd > 0 {
+		downloadMbps = float64(downloaded) * 8 / dd / 1e6
+	}
+	if ud > 0 {
+		uploadMbps = float64(uploaded) * 8 / ud / 1e6
+	}
+	return &speedTestCNResult{Server: server, PingMS: ping, DownloadMbps: downloadMbps, UploadMbps: uploadMbps, BytesDownloaded: downloaded, BytesUploaded: uploaded}, nil
 }
 
 func startSpeedSOCKS() (*exec.Cmd, error) {
@@ -499,12 +507,17 @@ func socksDialPort(ctx context.Context, address string, portNumber int) (net.Con
 	if err != nil {
 		return nil, err
 	}
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		deadline = time.Now().Add(8 * time.Second)
+	}
+	_ = c.SetDeadline(deadline)
 	if _, err = c.Write([]byte{5, 1, 0}); err != nil {
 		c.Close()
 		return nil, err
 	}
 	b := make([]byte, 2)
-	if _, err = io.ReadFull(c, b); err != nil || b[1] != 0 {
+	if _, err = io.ReadFull(c, b); err != nil || b[0] != 5 || b[1] != 0 {
 		c.Close()
 		return nil, fmt.Errorf("SOCKS negotiation failed")
 	}
@@ -513,9 +526,17 @@ func socksDialPort(ctx context.Context, address string, portNumber int) (net.Con
 		c.Close()
 		return nil, err
 	}
-	port := 0
-	fmt.Sscan(portText, &port)
-	req := []byte{5, 1, 0, 3, byte(len(host))}
+	if len(host) == 0 || len(host) > 255 {
+		c.Close()
+		return nil, fmt.Errorf("invalid target host length")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		c.Close()
+		return nil, fmt.Errorf("invalid target port %q", portText)
+	}
+	req := make([]byte, 0, 7+len(host))
+	req = append(req, 5, 1, 0, 3, byte(len(host)))
 	req = append(req, host...)
 	p := make([]byte, 2)
 	binary.BigEndian.PutUint16(p, uint16(port))
@@ -525,7 +546,7 @@ func socksDialPort(ctx context.Context, address string, portNumber int) (net.Con
 		return nil, err
 	}
 	head := make([]byte, 4)
-	if _, err = io.ReadFull(c, head); err != nil || head[1] != 0 {
+	if _, err = io.ReadFull(c, head); err != nil || head[0] != 5 || head[1] != 0 {
 		c.Close()
 		return nil, fmt.Errorf("SOCKS connect failed")
 	}
@@ -537,11 +558,29 @@ func socksDialPort(ctx context.Context, address string, portNumber int) (net.Con
 		n = 16
 	case 3:
 		x := make([]byte, 1)
-		io.ReadFull(c, x)
+		if _, err = io.ReadFull(c, x); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("SOCKS reply domain length failed: %w", err)
+		}
 		n = int(x[0])
+	default:
+		c.Close()
+		return nil, fmt.Errorf("SOCKS unsupported address type %d", head[3])
 	}
-	io.CopyN(io.Discard, c, int64(n+2))
+	if _, err = io.CopyN(io.Discard, c, int64(n+2)); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("SOCKS reply address read failed: %w", err)
+	}
+	_ = c.SetDeadline(time.Time{})
 	return c, nil
+}
+
+func speedServerEndpoint(serverURL, target string) string {
+	u, err := url.Parse(serverURL)
+	if err == nil && u.Scheme != "" && u.Host != "" {
+		return u.ResolveReference(&url.URL{Path: target}).String()
+	}
+	return strings.TrimSuffix(serverURL, "upload.php") + target
 }
 
 func runChinaSpeedTest(server speedServer) (*speedResult, error) {
@@ -559,14 +598,14 @@ func runChinaSpeedTest(server speedServer) (*speedResult, error) {
 		IdleConnTimeout:     20 * time.Second,
 	}
 	client := &http.Client{Transport: tr, Timeout: 12 * time.Second}
-	base := strings.TrimSuffix(server.URL, "upload.php")
+	latencyURL := speedServerEndpoint(server.URL, "latency.txt")
 	setSpeedStage("ping")
 	var ping float64
 	successes := 0
 	for attempt := 0; attempt < 6 && successes < 3; attempt++ {
 		st := time.Now()
 		pctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		req, _ := http.NewRequestWithContext(pctx, "GET", base+"latency.txt?x="+fmt.Sprint(time.Now().UnixNano()), nil)
+		req, _ := http.NewRequestWithContext(pctx, "GET", latencyURL+"?x="+fmt.Sprint(time.Now().UnixNano()), nil)
 		r, e := client.Do(req)
 		cancel()
 		if e != nil {
@@ -584,7 +623,7 @@ func runChinaSpeedTest(server speedServer) (*speedResult, error) {
 		return nil, fmt.Errorf("Ookla server did not answer through any active session")
 	}
 	ping /= float64(successes)
-	downloadURL := base + "random4000x4000.jpg?x=" + fmt.Sprint(time.Now().UnixNano())
+	downloadURL := speedServerEndpoint(server.URL, "random4000x4000.jpg") + "?x=" + fmt.Sprint(time.Now().UnixNano())
 	setSpeedStage("download")
 	st := time.Now()
 	downloaded, status, downloadErr := parallelDownload(client, downloadURL, 8*time.Second, 96<<20)
@@ -603,7 +642,14 @@ func runChinaSpeedTest(server speedServer) (*speedResult, error) {
 	if uploaded == 0 {
 		return nil, fmt.Errorf("Ookla upload test was rejected by server")
 	}
-	return &speedResult{Server: server, PingMS: ping, DownloadMbps: float64(downloaded) * 8 / dd / 1e6, UploadMbps: float64(uploaded) * 8 / ud / 1e6, BytesDownloaded: downloaded, BytesUploaded: uploaded}, nil
+	var downloadMbps, uploadMbps float64
+	if dd > 0 {
+		downloadMbps = float64(downloaded) * 8 / dd / 1e6
+	}
+	if ud > 0 {
+		uploadMbps = float64(uploaded) * 8 / ud / 1e6
+	}
+	return &speedResult{Server: server, PingMS: ping, DownloadMbps: downloadMbps, UploadMbps: uploadMbps, BytesDownloaded: downloaded, BytesUploaded: uploaded}, nil
 }
 
 func parallelUpload(client *http.Client, rawURL, contentType string, form bool, duration time.Duration, limit int64) int64 {
@@ -626,12 +672,14 @@ func parallelUpload(client *http.Client, rawURL, contentType string, form bool, 
 				req, _ := http.NewRequestWithContext(ctx, "POST", rawURL+"?stream="+strconv.Itoa(worker)+"&r="+fmt.Sprint(time.Now().UnixNano()), body)
 				req.ContentLength = length
 				req.Header.Set("Content-Type", contentType)
-				resp, _ := client.Do(req)
-				total.Add(body.N)
-				addSpeedBytes(body.N)
+				resp, err := client.Do(req)
 				if resp != nil {
 					io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					resp.Body.Close()
+				}
+				if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400 {
+					total.Add(body.N)
+					addSpeedBytes(body.N)
 				}
 			}
 		}(worker)
@@ -643,6 +691,13 @@ func parallelUpload(client *http.Client, rawURL, contentType string, form bool, 
 type countingReader struct {
 	R io.Reader
 	N int64
+}
+
+var speedDownloadBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
 }
 
 // parallelDownload approximates the multi-connection behavior of desktop
@@ -669,7 +724,9 @@ func parallelDownload(client *http.Client, rawURL string, duration time.Duration
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			buffer := make([]byte, 32*1024)
+			bufPtr := speedDownloadBufferPool.Get().(*[]byte)
+			defer speedDownloadBufferPool.Put(bufPtr)
+			buffer := *bufPtr
 			for ctx.Err() == nil && total.Load() < limit {
 				req, _ := http.NewRequestWithContext(ctx, "GET", rawURL+separator+"r="+fmt.Sprint(time.Now().UnixNano())+"&stream="+fmt.Sprint(worker), nil)
 				resp, err := client.Do(req)
@@ -700,11 +757,15 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, e
 }
 
+var zeroBlock [64 << 10]byte
+
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) {
-	for i := range p {
-		p[i] = 0
+	copied := 0
+	for copied < len(p) {
+		n := copy(p[copied:], zeroBlock[:])
+		copied += n
 	}
-	return len(p), nil
+	return copied, nil
 }

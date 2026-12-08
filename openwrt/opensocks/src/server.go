@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -24,7 +23,7 @@ func newServer(ctl *controller) *server {
 }
 
 func (s *server) listenAndServe(port int) error {
-	return serveHTTP(fmt.Sprintf("127.0.0.1:%d", port), s.routes())
+	return serveHTTP(fmt.Sprintf("127.0.0.1:%d", port), s.routes(true))
 }
 
 func serveHTTP(address string, handler http.Handler) error {
@@ -52,7 +51,7 @@ func serveHTTP(address string, handler http.Handler) error {
 	return server.ListenAndServe()
 }
 
-func (s *server) routes() http.Handler {
+func (s *server) routes(localOnly bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/register", s.handleRegister)
@@ -64,7 +63,6 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/history", s.handleHistory)
 	mux.HandleFunc("/reconnect", s.handleReconnect)
 	mux.HandleFunc("/settings", s.handleSettings)
-	mux.HandleFunc("/setup", s.handleSetup)
 	mux.HandleFunc("/logs", s.handleLogs)
 	mux.HandleFunc("/traffic", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, trafficStats()) })
 	mux.HandleFunc("/regiontest", s.handleRegionTest)
@@ -74,7 +72,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("/speedtestcn/run", s.handleSpeedTestCNRun)
 	mux.HandleFunc("/speedtest/job/start", s.handleSpeedJobStart)
 	mux.HandleFunc("/speedtest/job/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, currentSpeedJob()) })
-	mux.HandleFunc("/mobile/pairing", s.handleMobilePairing)
+	if localOnly {
+		mux.HandleFunc("/setup", s.handleSetup)
+		mux.HandleFunc("/mobile/pairing", s.handleMobilePairing)
+	}
 	return mux
 }
 
@@ -98,7 +99,7 @@ func (s *server) handleSpeedJobStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) listenAndServeMobile(port int, token string) error {
-	routes := s.routes()
+	routes := s.routes(false)
 	return serveHTTP(fmt.Sprintf("0.0.0.0:%d", port), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provided := r.Header.Get("Authorization")
 		want := "Bearer " + token
@@ -179,7 +180,7 @@ func (s *server) handleSpeedServers(w http.ResponseWriter, r *http.Request) {
 		pointers[i] = &servers[i]
 	}
 	measureSpeedHTTPPings(pointers, func(server *speedServer) string {
-		return strings.TrimSuffix(server.URL, "upload.php") + "latency.txt"
+		return speedServerEndpoint(server.URL, "latency.txt")
 	}, func(server *speedServer, ping float64) { server.PingMS = ping })
 	sort.SliceStable(servers, func(i, j int) bool {
 		return servers[i].PingMS > 0 && (servers[j].PingMS == 0 || servers[i].PingMS < servers[j].PingMS)
@@ -299,7 +300,8 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "lineID": s.ctl.engine.lineID, "lineName": s.ctl.engine.lineName})
+	lineID, lineName := s.ctl.engine.lineInfo()
+	writeJSON(w, map[string]any{"ok": true, "lineID": lineID, "lineName": lineName})
 }
 
 func (s *server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +353,8 @@ func (s *server) handleReconnect(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "lineID": s.ctl.engine.lineID, "lineName": s.ctl.engine.lineName})
+	lineID, lineName := s.ctl.engine.lineInfo()
+	writeJSON(w, map[string]any{"ok": true, "lineID": lineID, "lineName": lineName})
 }
 
 func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -361,21 +364,21 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		wasRunning := s.ctl.engine.isRunning()
 		var in struct {
-			Mode                    string `json:"mode"`
-			Tun                     *bool  `json:"tun"`
-			FreeOnly                *bool  `json:"free_only"`
-			AutoConnect             *bool  `json:"auto_connect"`
-			AutoRoute               *bool  `json:"auto_route"`
-			DualSessionExperimental *bool  `json:"dual_session_experimental"`
-			SessionCount            int    `json:"session_count"`
-			Slot2LineID             *int   `json:"slot2_line_id"`
-			Slot3LineID             *int   `json:"slot3_line_id"`
-			Region                  string `json:"region"`
-			ExcludeRegions          string `json:"exclude_regions"`
-			IncludeDomains          string `json:"include_domains"`
-			ExcludeDomains          string `json:"exclude_domains"`
-			IncludeCIDRs            string `json:"include_cidrs"`
-			ExcludeCIDRs            string `json:"exclude_cidrs"`
+			Mode                    string  `json:"mode"`
+			Tun                     *bool   `json:"tun"`
+			FreeOnly                *bool   `json:"free_only"`
+			AutoConnect             *bool   `json:"auto_connect"`
+			AutoRoute               *bool   `json:"auto_route"`
+			DualSessionExperimental *bool   `json:"dual_session_experimental"`
+			SessionCount            int     `json:"session_count"`
+			Slot2LineID             *int    `json:"slot2_line_id"`
+			Slot3LineID             *int    `json:"slot3_line_id"`
+			Region                  *string `json:"region"`
+			ExcludeRegions          *string `json:"exclude_regions"`
+			IncludeDomains          *string `json:"include_domains"`
+			ExcludeDomains          *string `json:"exclude_domains"`
+			IncludeCIDRs            *string `json:"include_cidrs"`
+			ExcludeCIDRs            *string `json:"exclude_cidrs"`
 		}
 		if err := decodeJSONBody(r.Body, &in); err != nil {
 			writeError(w, err)
@@ -412,12 +415,24 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if in.Slot3LineID != nil && *in.Slot3LineID >= 0 {
 			updates["slot3_line_id"] = strconv.Itoa(*in.Slot3LineID)
 		}
-		updates["region"] = in.Region
-		updates["exclude_regions"] = in.ExcludeRegions
-		updates["include_domains"] = in.IncludeDomains
-		updates["exclude_domains"] = in.ExcludeDomains
-		updates["include_cidrs"] = in.IncludeCIDRs
-		updates["exclude_cidrs"] = in.ExcludeCIDRs
+		if in.Region != nil {
+			updates["region"] = *in.Region
+		}
+		if in.ExcludeRegions != nil {
+			updates["exclude_regions"] = *in.ExcludeRegions
+		}
+		if in.IncludeDomains != nil {
+			updates["include_domains"] = *in.IncludeDomains
+		}
+		if in.ExcludeDomains != nil {
+			updates["exclude_domains"] = *in.ExcludeDomains
+		}
+		if in.IncludeCIDRs != nil {
+			updates["include_cidrs"] = *in.IncludeCIDRs
+		}
+		if in.ExcludeCIDRs != nil {
+			updates["exclude_cidrs"] = *in.ExcludeCIDRs
+		}
 		saveSettings(updates)
 		s.ctl.refreshSettings()
 		if wasRunning {

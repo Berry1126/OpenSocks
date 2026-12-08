@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"net"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -13,28 +12,18 @@ import (
 // configured service suffixes. It does not sit in the DNS path, so a failure
 // here can never break client name resolution.
 func observeDNSAnswers() {
-	const (
-		afPacket       = 17
-		ethPIP         = 0x0800
-		soBindToDevice = 25
-	)
 	device := detectLANDevice()
 	trustedIP, trustedMAC := lanIdentity(device)
 	if trustedIP == nil || len(trustedMAC) != 6 {
 		logf("dns observer unavailable: LAN identity could not be verified")
 		return
 	}
-	fd, err := syscall.Socket(afPacket, syscall.SOCK_RAW, int(htons(ethPIP)))
+	fd, err := openDNSPacketSocket(device)
 	if err != nil {
 		logf("dns observer unavailable: %v", err)
 		return
 	}
-	defer syscall.Close(fd)
-	_ = syscall.SetsockoptString(fd, syscall.SOL_SOCKET, soBindToDevice, device)
-	if err := attachDNSResponseFilter(fd); err != nil {
-		logf("dns observer disabled because the kernel filter could not be attached: %v", err)
-		return
-	}
+	defer closeDNSPacketSocket(fd)
 
 	type learning struct {
 		group string
@@ -60,21 +49,27 @@ func observeDNSAnswers() {
 			}
 		}
 	}()
+	excluded := splitConfigValues(readSettings().ExcludeDomains)
+	lastExcludeRefresh := time.Now()
 	buf := make([]byte, 8192)
 	for {
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, err := recvDNSPacket(fd, buf)
 		if err != nil || n < 42 {
 			continue
 		}
+		if time.Since(lastExcludeRefresh) >= 30*time.Second {
+			excluded = splitConfigValues(readSettings().ExcludeDomains)
+			lastExcludeRefresh = time.Now()
+		}
 		names, ips := dnsIPv4Answers(buf[:n], trustedIP, trustedMAC)
 		if len(ips) > 0 {
-			if chinaRouteForDNSNames(names) {
+			if chinaRouteForDNSNamesWithExcludes(names, excluded) {
 				select {
 				case learned <- learning{group: "", ips: ips}:
 				default:
 				}
 			}
-			for _, group := range serviceGroupsForDNSNames(names) {
+			for _, group := range serviceGroupsForDNSNamesWithExcludes(names, excluded) {
 				select {
 				case learned <- learning{group: group, ips: ips}:
 				default:
@@ -113,16 +108,37 @@ func serviceForDNSNames(names []string) string {
 }
 
 func chinaRouteForDNSNames(names []string) bool {
+	return chinaRouteForDNSNamesWithExcludes(names, nil)
+}
+
+func chinaRouteForDNSNamesWithExcludes(names, excluded []string) bool {
+	if len(excluded) > 0 {
+		for _, name := range names {
+			if domainMatchesAny(name, excluded) {
+				return false
+			}
+		}
+	}
+	rulesMu.RLock()
+	domainSet := cnDomainSuffixSet
+	rulesMu.RUnlock()
 	for _, name := range names {
 		n := strings.TrimSuffix(strings.ToLower(name), ".")
+		if n == "" {
+			continue
+		}
 		if n == "cn" || strings.HasSuffix(n, ".cn") {
 			return true
 		}
-		for _, suffix := range cnDomainSuffixes {
-			s := strings.TrimPrefix(strings.ToLower(suffix), ".")
-			if n == s || strings.HasSuffix(n, "."+s) {
+		for label := n; ; {
+			if _, ok := domainSet[label]; ok {
 				return true
 			}
+			dot := strings.IndexByte(label, '.')
+			if dot < 0 {
+				break
+			}
+			label = label[dot+1:]
 		}
 	}
 	return false
@@ -132,22 +148,50 @@ func chinaRouteForDNSNames(names []string) bool {
 // CNAMEs. Keep every matching service association; nftables applies the stable
 // group priority and counts the flow only once.
 func serviceGroupsForDNSNames(names []string) []string {
-	matched := make([]string, 0, 2)
-	for _, g := range chinaServiceGroups { // specific groups retain priority
-		found := false
+	return serviceGroupsForDNSNamesWithExcludes(names, nil)
+}
+
+func serviceGroupsForDNSNamesWithExcludes(names, excluded []string) []string {
+	if len(excluded) > 0 {
 		for _, name := range names {
-			for _, suffix := range g.Domains {
-				n, s := strings.TrimSuffix(strings.ToLower(name), "."), strings.TrimPrefix(strings.ToLower(suffix), ".")
-				if n == s || strings.HasSuffix(n, "."+s) {
-					found = true
-					break
-				}
-			}
-			if found {
-				break
+			if domainMatchesAny(name, excluded) {
+				return nil
 			}
 		}
-		if found {
+	}
+	rulesMu.RLock()
+	groupMap := serviceDomainGroupMap
+	groups := activeRules.ServiceGroups
+	rulesMu.RUnlock()
+	seen := make([]bool, len(groups))
+	anyMatched := false
+	for _, name := range names {
+		n := strings.TrimSuffix(strings.ToLower(name), ".")
+		if n == "" {
+			continue
+		}
+		for label := n; ; {
+			if indices := groupMap[label]; len(indices) > 0 {
+				for _, idx := range indices {
+					if idx < len(seen) {
+						seen[idx] = true
+						anyMatched = true
+					}
+				}
+			}
+			dot := strings.IndexByte(label, '.')
+			if dot < 0 {
+				break
+			}
+			label = label[dot+1:]
+		}
+	}
+	if !anyMatched {
+		return nil
+	}
+	matched := make([]string, 0, 2)
+	for idx, g := range groups {
+		if seen[idx] {
 			matched = append(matched, g.Name)
 		}
 	}

@@ -65,6 +65,7 @@ type controller struct {
 	api       *apiClient
 	engine    *engine
 	cfg       *settings
+	apiMu     sync.RWMutex
 	authMu    sync.Mutex
 	connectMu sync.Mutex
 	cfgMu     sync.RWMutex
@@ -81,12 +82,24 @@ func newController(cfg *settings) *controller {
 	}
 }
 
+func (c *controller) apiClient() *apiClient {
+	c.apiMu.RLock()
+	defer c.apiMu.RUnlock()
+	return c.api
+}
+
+func (c *controller) setAPIClient(client *apiClient) {
+	c.apiMu.Lock()
+	c.api = client
+	c.apiMu.Unlock()
+}
+
 func (c *controller) refreshSettings() {
 	config := readSettings()
 	c.cfgMu.Lock()
 	c.cfg = config
 	c.cfgMu.Unlock()
-	c.api.configure(config.APIDomain, config.Token)
+	c.apiClient().configure(config.APIDomain, config.Token)
 }
 
 func (c *controller) currentSettings() settings {
@@ -103,14 +116,14 @@ func (c *controller) setSessionToken(token string) {
 
 // loggedIn reports whether we hold a usable session (cookie or legacy token).
 func (c *controller) loggedIn() bool {
-	return c.api.hasAuth() || c.currentSettings().Token != ""
+	return c.apiClient().hasAuth() || c.currentSettings().Token != ""
 }
 
 // --- auth ------------------------------------------------------------------
 
 // registerByDevice obtains a token for free lines without an account.
 func (c *controller) registerByDevice() (string, error) {
-	token, err := c.api.registerByDevice()
+	token, err := c.apiClient().registerByDevice()
 	if err != nil {
 		return "", err
 	}
@@ -154,8 +167,9 @@ func (c *controller) login(in loginInput) (string, error) {
 		in.AuthType = "password"
 	}
 	// force a fresh session: ignore any stale stored token
-	c.api.clearAuth()
-	session, err := c.api.login(loginRequest{
+	api := c.apiClient()
+	api.clearAuth()
+	session, err := api.login(loginRequest{
 		AuthBy:   in.AuthBy,
 		AuthType: in.AuthType,
 		Username: in.Username,
@@ -181,7 +195,7 @@ func (c *controller) login(in loginInput) (string, error) {
 }
 
 func (c *controller) logout() {
-	c.api.clearAuth()
+	c.apiClient().clearAuth()
 	saveToken("")
 	c.setSessionToken("")
 	saveAccount(nil)
@@ -201,8 +215,9 @@ func (c *controller) reauthenticate() error {
 		return fmt.Errorf("session expired and no saved credentials are available: %w", err)
 	}
 	logf("session expired; automatically renewing the saved session")
-	c.api.clearAuth()
-	session, err := c.api.login(loginRequest{
+	api := c.apiClient()
+	api.clearAuth()
+	session, err := api.login(loginRequest{
 		AuthBy: creds.AuthBy, AuthType: creds.AuthType, Username: creds.Username,
 		Password: creds.Password, Email: creds.Email, Phone: creds.Phone, CC: creds.CC,
 	})
@@ -219,7 +234,7 @@ func (c *controller) getLinesAuthenticated() ([]line, error) {
 	var lines []line
 	var err error
 	for cycle := 0; cycle < 3; cycle++ {
-		lines, err = c.api.getLines()
+		lines, err = c.apiClient().getLines()
 		if err == nil || !isAPIErrorCode(err, 20001) {
 			break
 		}
@@ -375,10 +390,11 @@ func (c *controller) connect(wantID int) error {
 		return fmt.Errorf("not logged in: register (free) or login first")
 	}
 	if c.engine.isRunning() {
-		if wantID <= 0 || wantID == c.engine.lineID {
+		currentLineID, _ := c.engine.lineInfo()
+		if wantID <= 0 || wantID == currentLineID {
 			return nil
 		}
-		logf("switching server from line %d to line %d", c.engine.lineID, wantID)
+		logf("switching server from line %d to line %d", currentLineID, wantID)
 		switching = true
 	}
 
@@ -411,7 +427,7 @@ func (c *controller) connect(wantID int) error {
 	}
 	var resp *connectResponse
 	for cycle := 0; cycle < 3; cycle++ {
-		resp, err = c.api.connect(ln.ID, req)
+		resp, err = c.apiClient().connect(ln.ID, req)
 		if err == nil || !isAPIErrorCode(err, 20001) {
 			break
 		}
@@ -462,6 +478,8 @@ func (c *controller) reconnect(historyID string) error {
 }
 
 func (c *controller) disconnect() error {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
 	c.refreshSettings()
 	c.engine.stop()
 	teardownRedirect()
@@ -474,10 +492,11 @@ func (c *controller) status() map[string]any {
 	cfg := c.currentSettings()
 	acc := loadAccount()
 	lanDevice, routingApplied := networkIntegrationState()
+	lineID, lineName := c.engine.lineInfo()
 	return map[string]any{
 		"running":            c.engine.isRunning(),
-		"lineID":             c.engine.lineID,
-		"lineName":           c.engine.lineName,
+		"lineID":             lineID,
+		"lineName":           lineName,
 		"token":              cfg.Token != "",
 		"mode":               cfg.Mode,
 		"tun":                false,
