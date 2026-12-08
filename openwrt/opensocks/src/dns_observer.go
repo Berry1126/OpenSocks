@@ -120,18 +120,15 @@ func chinaRouteForDNSNamesWithExcludes(names, excluded []string) bool {
 		}
 	}
 	rulesMu.RLock()
-	domainSet := cnDomainSuffixSet
+	hashes := cnDomainHashes
 	rulesMu.RUnlock()
 	for _, name := range names {
 		n := strings.TrimSuffix(strings.ToLower(name), ".")
 		if n == "" {
 			continue
 		}
-		if n == "cn" || strings.HasSuffix(n, ".cn") {
-			return true
-		}
 		for label := n; ; {
-			if _, ok := domainSet[label]; ok {
+			if containsHash(hashes, fnv1a64(label)) {
 				return true
 			}
 			dot := strings.IndexByte(label, '.')

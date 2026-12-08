@@ -65,7 +65,7 @@ jobs:
             test "$(sed -n 's/^PKG_VERSION:=//p' "$makefile")" = "$VERSION"
             test "$(sed -n 's/^PKG_RELEASE:=//p' "$makefile")" = "$RELEASE"
           done
-          FEED_BASE="${OPKG_FEED_BASE:-https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}}"
+          FEED_BASE="${OPKG_FEED_BASE:-https://github.com/${GITHUB_REPOSITORY}/releases/latest/download}"
           if [ -n "$OPKG_SIGNING_KEY" ]; then
             umask 077
             printf '%s\n' "$OPKG_SIGNING_KEY" > "${RUNNER_TEMP}/opensocks-usign.sec"

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.15
+
+### Memory & routing accuracy
+
+- Replaced the string-map China domain matcher with a streaming FNV-1a 64-bit sorted hash table (`[]uint64`, ~850 KiB for 108k domains with zero heap pointers or raw `/tmp` file retention).
+- Removed blind `.cn` wildcard matching in passive DNS learning so Cloudflare/foreign-hosted `.cn` domains are not routed or leaked into `domain4` unless explicitly listed.
+- Added 24-hour automatic refresh for both `china_ip_list.txt` and external China domain lists.
+
+### Signed automatic updates
+
+- Generated an Ed25519 OpenWrt `usign` repository key (`f225461a3a90de97`), configured signed `Packages` / `SHA256SUMS` releases, bundled the public key into `opensocks-minimal`, and pointed `feed_url` to `releases/latest/download` for boot-time automatic updates.
+
 ## 0.2.14
 
 ### Bug fixes & reliability

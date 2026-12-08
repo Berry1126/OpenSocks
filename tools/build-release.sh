@@ -31,7 +31,7 @@ detect_repo_slug() {
 }
 
 REPO_SLUG="$(detect_repo_slug)"
-FEED_BASE="${FEED_BASE:-https://github.com/${REPO_SLUG}/releases/download/v${VERSION}}"
+FEED_BASE="${FEED_BASE:-https://github.com/${REPO_SLUG}/releases/latest/download}"
 FEED_BASE="${FEED_BASE%/}"
 FEED_LAYOUT="${FEED_LAYOUT:-auto}"
 if [ "$FEED_LAYOUT" = "auto" ]; then
@@ -289,6 +289,11 @@ uci commit opensocks
 exit 0
 EOF
 cp "$ROOT/openwrt/opensocks-minimal/files/etc/init.d/opensocks" "$minimal_data/etc/init.d/opensocks"
+if [ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] && [ -n "$key_fingerprint" ]; then
+	mkdir -p "$minimal_data/etc/opkg/keys"
+	cp "$PUBLIC_KEY" "$minimal_data/etc/opkg/keys/$key_fingerprint"
+	chmod 0644 "$minimal_data/etc/opkg/keys/$key_fingerprint"
+fi
 sed \
 	-e "s|@FEED_BASE@|$FEED_BASE|g" \
 	-e "s|@FEED_KEY_FP@|$key_fingerprint|g" \

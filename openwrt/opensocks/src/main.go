@@ -104,7 +104,13 @@ func runDaemon() {
 			ctl.refreshSettings()
 			if cur := ctl.currentSettings(); ctl.engine.isRunning() && cur.Mode == "smart" {
 				refreshRoutingRules(&cur)
-				refreshDomainRoutes()
+				if chinaRoutesStale() {
+					if err := setupRedirect(cur.Mode, ctl.engine.serverAddresses(), ctl.engine.activeSessionCount()); err != nil {
+						logf("periodic China route refresh failed: %v", err)
+					}
+				} else {
+					refreshDomainRoutes()
+				}
 			}
 		}
 	}()

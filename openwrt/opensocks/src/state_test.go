@@ -151,13 +151,15 @@ func TestDNSResponseKeepsEveryMatchingService(t *testing.T) {
 }
 
 func TestChinaRouteDNSNamesIncludeAllCNDomainsAndKnownServices(t *testing.T) {
-	for _, name := range []string{"assets.example.cn", "quote.eastmoney.com", "cdn.game.gtimg.cn"} {
+	for _, name := range []string{"www.12306.cn", "quote.eastmoney.com", "cdn.game.gtimg.cn"} {
 		if !chinaRouteForDNSNames([]string{name}) {
 			t.Fatalf("China DNS name %q was not routed", name)
 		}
 	}
-	if chinaRouteForDNSNames([]string{"www.google.com"}) {
-		t.Fatal("non-China DNS name was routed")
+	for _, name := range []string{"www.google.com", "cloudflare-test.example.cn"} {
+		if chinaRouteForDNSNames([]string{name}) {
+			t.Fatalf("unlisted/non-China DNS name %q was blindly routed", name)
+		}
 	}
 }
 
@@ -292,8 +294,11 @@ func TestDNSLookupPreservesGroupPriorityAndCN(t *testing.T) {
 			t.Fatalf("groups[%d] = %q, want %q (full=%v)", i, groups[i], want[i], groups)
 		}
 	}
-	if !chinaRouteForDNSNames([]string{"sub.example.cn"}) {
-		t.Fatal("expected .cn subdomain to match China route")
+	if !chinaRouteForDNSNames([]string{"sub.12306.cn"}) {
+		t.Fatal("expected listed .cn subdomain to match China route")
+	}
+	if chinaRouteForDNSNames([]string{"sub.unlisted-cloudflare.cn"}) {
+		t.Fatal("unlisted .cn subdomain must not blindly match China route")
 	}
 	if !chinaRouteForDNSNames([]string{"xn--f91ab.com"}) {
 		t.Fatal("expected Punycode cnDomainSuffixes entry to match")
@@ -326,29 +331,27 @@ full:api.youku.com
 DOMAIN-SUFFIX,weibo.com,PROXY
 DOMAIN,www.jd.com,PROXY
 taobao.com # inline comment
+taobao.com
 invalid domain with spaces
 蚂蚁.com
 `)
 	got := parseDomainList(raw)
 	for _, want := range []string{"bilibili.com", "qq.com", "iqiyi.com", "api.youku.com", "weibo.com", "www.jd.com", "taobao.com"} {
-		if _, ok := got[want]; !ok {
-			t.Fatalf("missing parsed domain %q in %v", want, got)
+		if !containsHash(got, fnv1a64(want)) {
+			t.Fatalf("missing parsed domain hash for %q", want)
 		}
 	}
 	if len(got) != 7 {
-		t.Fatalf("parsed domain count = %d, want 7 (%v)", len(got), got)
+		t.Fatalf("parsed deduplicated hash count = %d, want 7", len(got))
 	}
 }
 
 func TestRulesFileOverrideAndExternalDomains(t *testing.T) {
-	origEngineDir := engineDir
-	engineDir = t.TempDir()
 	t.Cleanup(func() {
-		engineDir = origEngineDir
 		rulesMu.Lock()
 		rulesFileCache.loaded = false
 		externalDomainsCache.url = ""
-		externalDomainsCache.domains = nil
+		externalDomainsCache.hashes = nil
 		applyRoutingRulesLocked(defaultRules, nil)
 		rulesMu.Unlock()
 	})

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,38 +20,43 @@ import (
 //go:embed default_rules.json
 var defaultRulesJSON []byte
 
+const (
+	externalDomainsTTL = 24 * time.Hour
+	chinaRoutesTTL     = 24 * time.Hour
+)
+
 type serviceGroup struct {
 	Name    string   `json:"name"`
 	Domains []string `json:"domains"`
 }
 
 type routingRules struct {
-	ChinaDomains             []string       `json:"china_domains"`
-	ServiceGroups            []serviceGroup `json:"service_groups"`
-	HonorOfKingsDirectCIDRs  []string       `json:"honor_of_kings_direct_cidrs"`
-	PublicEncryptedDNS4      []string       `json:"public_encrypted_dns4"`
+	ChinaDomains            []string       `json:"china_domains"`
+	ServiceGroups           []serviceGroup `json:"service_groups"`
+	HonorOfKingsDirectCIDRs []string       `json:"honor_of_kings_direct_cidrs"`
+	PublicEncryptedDNS4     []string       `json:"public_encrypted_dns4"`
 }
 
 var (
 	rulesMu               sync.RWMutex
 	defaultRules          routingRules
 	activeRules           routingRules
-	cnDomainSuffixSet     map[string]struct{}
+	cnDomainHashes        []uint64
 	serviceDomainGroupMap map[string][]int
 
 	rulesFileCache struct {
-		path    string
-		hasStat bool
-		modTime time.Time
-		size    int64
+		path     string
+		hasStat  bool
+		modTime  time.Time
+		size     int64
 		override routingRules
-		loaded  bool
+		loaded   bool
 	}
 	externalDomainsCache struct {
-		url      string
-		sha256   string
-		at       time.Time
-		domains  map[string]struct{}
+		url    string
+		sha256 string
+		at     time.Time
+		hashes []uint64
 	}
 )
 
@@ -57,6 +65,39 @@ func init() {
 		panic(fmt.Sprintf("invalid embedded default_rules.json: %v", err))
 	}
 	applyRoutingRulesLocked(defaultRules, nil)
+}
+
+func fnv1a64(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func sortAndDedupeUint64(values []uint64) []uint64 {
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	n := 0
+	for _, v := range values {
+		if n == 0 || values[n-1] != v {
+			values[n] = v
+			n++
+		}
+	}
+	return values[:n]
+}
+
+func containsHash(sorted []uint64, target uint64) bool {
+	idx := sort.Search(len(sorted), func(i int) bool { return sorted[i] >= target })
+	return idx < len(sorted) && sorted[idx] == target
 }
 
 func cloneServiceGroups(src []serviceGroup) []serviceGroup {
@@ -70,7 +111,7 @@ func cloneServiceGroups(src []serviceGroup) []serviceGroup {
 	return out
 }
 
-func applyRoutingRulesLocked(rules routingRules, externalDomains map[string]struct{}) {
+func applyRoutingRulesLocked(rules routingRules, externalHashes []uint64) {
 	activeRules = routingRules{
 		ChinaDomains:            append([]string(nil), rules.ChinaDomains...),
 		ServiceGroups:           cloneServiceGroups(rules.ServiceGroups),
@@ -82,14 +123,12 @@ func applyRoutingRulesLocked(rules routingRules, externalDomains map[string]stru
 	honorOfKingsDirectCIDRs = append([]string(nil), activeRules.HonorOfKingsDirectCIDRs...)
 	publicEncryptedDNS4 = append([]string(nil), activeRules.PublicEncryptedDNS4...)
 
-	domainSet := make(map[string]struct{}, len(activeRules.ChinaDomains)+len(externalDomains)+128)
+	hashes := make([]uint64, 0, len(activeRules.ChinaDomains)+len(externalHashes)+256)
+	hashes = append(hashes, externalHashes...)
 	for _, suffix := range activeRules.ChinaDomains {
 		if d := normalizeDomainToken(suffix); d != "" {
-			domainSet[d] = struct{}{}
+			hashes = append(hashes, fnv1a64(d))
 		}
-	}
-	for d := range externalDomains {
-		domainSet[d] = struct{}{}
 	}
 	groupMap := make(map[string][]int, 256)
 	for idx, g := range activeRules.ServiceGroups {
@@ -98,14 +137,14 @@ func applyRoutingRulesLocked(rules routingRules, externalDomains map[string]stru
 			if d == "" {
 				continue
 			}
-			domainSet[d] = struct{}{}
+			hashes = append(hashes, fnv1a64(d))
 			existing := groupMap[d]
 			if len(existing) == 0 || existing[len(existing)-1] != idx {
 				groupMap[d] = append(existing, idx)
 			}
 		}
 	}
-	cnDomainSuffixSet = domainSet
+	cnDomainHashes = sortAndDedupeUint64(hashes)
 	serviceDomainGroupMap = groupMap
 }
 
@@ -123,12 +162,15 @@ func normalizeDomainToken(raw string) string {
 	return d
 }
 
-// parseDomainList parses dnsmasq (`server=/domain/dns`), v2ray-rules-dat
-// (`domain:x`, `full:x`), Clash (`DOMAIN-SUFFIX,x`), and plain domain lists.
-func parseDomainList(raw []byte) map[string]struct{} {
-	out := make(map[string]struct{}, 1024)
-	for _, lineBytes := range bytes.Split(raw, []byte{'\n'}) {
-		line := strings.TrimSpace(string(lineBytes))
+// parseDomainListReader streams dnsmasq (`server=/domain/dns`), v2ray-rules-dat
+// (`domain:x`, `full:x`), Clash (`DOMAIN-SUFFIX,x`), and plain domain lists
+// directly into a compact sorted []uint64 slice without holding raw strings.
+func parseDomainListReader(r io.Reader) ([]uint64, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), 256<<10)
+	hashes := make([]uint64, 0, 1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
 			continue
 		}
@@ -157,10 +199,18 @@ func parseDomainList(raw []byte) map[string]struct{} {
 			candidate = line
 		}
 		if d := normalizeDomainToken(candidate); d != "" {
-			out[d] = struct{}{}
+			hashes = append(hashes, fnv1a64(d))
 		}
 	}
-	return out
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return sortAndDedupeUint64(hashes), nil
+}
+
+func parseDomainList(raw []byte) []uint64 {
+	hashes, _ := parseDomainListReader(bytes.NewReader(raw))
+	return hashes
 }
 
 func loadRulesOverride(path string) (routingRules, bool) {
@@ -222,7 +272,7 @@ func mergeRules(base, override routingRules) routingRules {
 	return merged
 }
 
-func loadExternalChinaDomains(cfg *settings) (map[string]struct{}, error) {
+func loadExternalChinaDomains(cfg *settings) ([]uint64, error) {
 	domainURL := strings.TrimSpace(cfg.ChinaDomainsURL)
 	if domainURL == "" {
 		return nil, nil
@@ -230,51 +280,53 @@ func loadExternalChinaDomains(cfg *settings) (map[string]struct{}, error) {
 	expectedHash := strings.ToLower(strings.TrimSpace(cfg.ChinaDomainsSHA256))
 	rulesMu.RLock()
 	if externalDomainsCache.url == domainURL && externalDomainsCache.sha256 == expectedHash &&
-		len(externalDomainsCache.domains) > 0 && time.Since(externalDomainsCache.at) < time.Hour {
-		cached := externalDomainsCache.domains
+		len(externalDomainsCache.hashes) > 0 && time.Since(externalDomainsCache.at) < externalDomainsTTL {
+		cached := externalDomainsCache.hashes
 		rulesMu.RUnlock()
 		return cached, nil
 	}
+	prevHashes := externalDomainsCache.hashes
 	rulesMu.RUnlock()
 
 	u, err := url.Parse(domainURL)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && !isLoopbackHost(u.Hostname())) {
-		return nil, fmt.Errorf("invalid China domain URL %q", domainURL)
+		return prevHashes, fmt.Errorf("invalid China domain URL %q", domainURL)
 	}
-	path := filepath.Join(engineDir, "china_domains.txt")
-	if expectedHash != "" {
-		if !verifiedFile(path, expectedHash) {
-			_ = os.Remove(path)
-			if err := download(domainURL, path); err != nil {
-				return nil, fmt.Errorf("China domain download failed: %w", err)
-			}
-		}
-		if !verifiedFile(path, expectedHash) {
-			_ = os.Remove(path)
-			return nil, fmt.Errorf("China domain signature hash mismatch")
-		}
-	} else {
-		info, statErr := os.Stat(path)
-		if statErr != nil || info.Size() == 0 {
-			_ = os.Remove(path)
-			if err := download(domainURL, path); err != nil {
-				return nil, fmt.Errorf("China domain download failed: %w", err)
-			}
-		}
-	}
-	b, err := os.ReadFile(path)
+	client := http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(domainURL)
 	if err != nil {
-		return nil, err
+		return prevHashes, fmt.Errorf("China domain download failed: %w", err)
 	}
-	parsed := parseDomainList(b)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return prevHashes, fmt.Errorf("China domain download failed: HTTP %d", resp.StatusCode)
+	}
+
+	const maxDomainListSize = 16 << 20
+	var reader io.Reader = io.LimitReader(resp.Body, maxDomainListSize)
+	var sum [sha256.Size]byte
+	hasher := sha256.New()
+	if expectedHash != "" {
+		reader = io.TeeReader(reader, hasher)
+	}
+	parsed, err := parseDomainListReader(reader)
+	if err != nil {
+		return prevHashes, fmt.Errorf("China domain parse failed: %w", err)
+	}
+	if expectedHash != "" {
+		copy(sum[:], hasher.Sum(nil))
+		if fmt.Sprintf("%x", sum) != expectedHash {
+			return prevHashes, fmt.Errorf("China domain signature hash mismatch")
+		}
+	}
 	if len(parsed) == 0 {
-		return nil, fmt.Errorf("China domain list is empty")
+		return prevHashes, fmt.Errorf("China domain list is empty")
 	}
 	rulesMu.Lock()
 	externalDomainsCache.url = domainURL
 	externalDomainsCache.sha256 = expectedHash
 	externalDomainsCache.at = time.Now()
-	externalDomainsCache.domains = parsed
+	externalDomainsCache.hashes = parsed
 	rulesMu.Unlock()
 	return parsed, nil
 }
@@ -287,7 +339,7 @@ func refreshRoutingRules(cfg *settings) {
 	if override, ok := loadRulesOverride(cfg.RulesFile); ok {
 		merged = mergeRules(merged, override)
 	}
-	var external map[string]struct{}
+	var external []uint64
 	if cfg.ChinaDomainsURL != "" {
 		var err error
 		external, err = loadExternalChinaDomains(cfg)
@@ -303,10 +355,7 @@ func refreshRoutingRules(cfg *settings) {
 func currentChinaDomains() []string {
 	rulesMu.RLock()
 	defer rulesMu.RUnlock()
-	out := make([]string, 0, len(cnDomainSuffixSet))
-	for d := range cnDomainSuffixSet {
-		out = append(out, d)
-	}
+	out := append([]string(nil), activeRules.ChinaDomains...)
 	sort.Strings(out)
 	return out
 }

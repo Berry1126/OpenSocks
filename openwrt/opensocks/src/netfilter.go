@@ -632,6 +632,14 @@ func resolveIPv4(host string) string {
 	return ""
 }
 
+func chinaRoutesStale() bool {
+	info, err := os.Stat(filepath.Join(engineDir, "china_ip_list.txt"))
+	if err != nil || info.Size() == 0 {
+		return true
+	}
+	return time.Since(info.ModTime()) >= chinaRoutesTTL
+}
+
 func loadChinaRoutes(cfg *settings) ([]string, error) {
 	routeURL := strings.TrimSpace(cfg.ChinaRoutesURL)
 	u, err := url.Parse(routeURL)
@@ -657,6 +665,10 @@ func loadChinaRoutes(cfg *settings) ([]string, error) {
 			_ = os.Remove(path)
 			if err := download(routeURL, path); err != nil {
 				return nil, fmt.Errorf("China route download failed: %w", err)
+			}
+		} else if time.Since(info.ModTime()) >= chinaRoutesTTL {
+			if err := download(routeURL, path); err != nil {
+				logf("warning: China route refresh failed (using cached list): %v", err)
 			}
 		}
 	}

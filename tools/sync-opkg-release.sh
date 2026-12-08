@@ -36,7 +36,7 @@ if [ -z "$public_key_fingerprint" ] && [ -d "$ROOT/keys" ]; then
 		esac
 	done
 fi
-public_key_fingerprint="${public_key_fingerprint:-d24a5e234001294c}"
+public_key_fingerprint="${public_key_fingerprint:-f225461a3a90de97}"
 api="https://api.github.com/repos/$repository/releases/latest"
 
 tag="${RELEASE_TAG:-}"
