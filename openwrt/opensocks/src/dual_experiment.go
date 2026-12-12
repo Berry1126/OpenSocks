@@ -267,6 +267,8 @@ func (c *controller) connectMultiLine(ln *line, request connectRequest, switchin
 		saveSetting("selected_line_id", fmt.Sprint(ln.ID))
 		c.refreshSettings()
 	}
+	c.setManualDisconnect(false)
+	c.setHealthError("")
 	return nil
 }
 

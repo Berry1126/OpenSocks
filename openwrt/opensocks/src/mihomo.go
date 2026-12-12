@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -32,11 +33,60 @@ var (
 	dnsPort      = 1053
 )
 
+type managedProc struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func startManagedProc(cmd *exec.Cmd) (*managedProc, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := &managedProc{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	go func() {
+		_ = cmd.Wait()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+func (p *managedProc) isAlive() bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func stopManagedProc(p *managedProc, timeout time.Duration) {
+	if p == nil || !p.isAlive() {
+		return
+	}
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	}
+	select {
+	case <-p.done:
+	case <-time.After(timeout):
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Kill()
+		}
+		<-p.done
+	}
+}
+
 type engine struct {
 	mu           sync.Mutex
-	cmd          *exec.Cmd
-	cmd2         *exec.Cmd
-	cmd3         *exec.Cmd
+	procs        []*managedProc
+	ports        []int
+	endpoints    []string
 	connected    bool
 	lineName     string
 	lineID       int
@@ -288,6 +338,10 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 	if e.isRunningLocked() {
 		return fmt.Errorf("engine already running")
 	}
+	// If any partial processes remained after another slot crashed, stop them
+	// before spawning replacements so local ports never fail with EADDRINUSE.
+	e.stopLocked()
+
 	boot := selectedBoot(conn)
 	if boot == nil || strings.EqualFold(boot.Proto, "Trojan") {
 		return fmt.Errorf("lightweight engine requires a Shadowsocks line")
@@ -296,7 +350,7 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 	if !fileExists(binary) {
 		return fmt.Errorf("lightweight engine %s is not installed", binary)
 	}
-	startOne := func(connection *connectResponse, port int, path string, udp bool) (*exec.Cmd, error) {
+	startOne := func(connection *connectResponse, port int, path string, udp bool) (*managedProc, error) {
 		selected := selectedBoot(connection)
 		if selected == nil || strings.EqualFold(selected.Proto, "Trojan") {
 			return nil, fmt.Errorf("lightweight engine requires a Shadowsocks line")
@@ -319,52 +373,53 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 		}
 		cmd := exec.Command(binary, args...)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Start(); err != nil {
+		proc, err := startManagedProc(cmd)
+		if err != nil {
 			return nil, err
 		}
-		return cmd, nil
+		select {
+		case <-proc.done:
+			return nil, fmt.Errorf("ss-redir exited immediately during startup")
+		case <-time.After(150 * time.Millisecond):
+		}
+		return proc, nil
 	}
 	if err := os.MkdirAll(engineDir, 0755); err != nil {
 		return err
 	}
-	cmd, err := startOne(conn, mixedPort, engineConf, true)
-	if err != nil {
-		return fmt.Errorf("ss-redir start failed: %w", err)
-	}
-	e.cmd = cmd
-	if len(connections) >= 2 {
-		e.cmd2, err = startOne(connections[1], dualPort, engineDir+"/config-2.yaml", true)
+
+	slotPorts := []int{mixedPort, dualPort, triplePort}
+	slotPaths := []string{engineConf, engineDir + "/config-2.yaml", engineDir + "/config-3.yaml"}
+	started := make([]*managedProc, 0, len(connections))
+	for i, c := range connections {
+		proc, err := startOne(c, slotPorts[i], slotPaths[i], true)
 		if err != nil {
-			stopCmd(e.cmd, 3*time.Second)
-			e.cmd = nil
-			return fmt.Errorf("second ss-redir start failed: %w", err)
+			for j := len(started) - 1; j >= 0; j-- {
+				stopManagedProc(started[j], 3*time.Second)
+			}
+			return fmt.Errorf("ss-redir slot %d start failed: %w", i+1, err)
 		}
-	} else {
-		// Do not let speed-test helpers mistake a stale dual configuration for
-		// an active second authenticated session.
-		_ = os.Remove(engineDir + "/config-2.yaml")
+		started = append(started, proc)
 	}
-	if len(connections) >= 3 {
-		e.cmd3, err = startOne(connections[2], triplePort, engineDir+"/config-3.yaml", true)
-		if err != nil {
-			stopCmd(e.cmd2, 3*time.Second)
-			e.cmd2 = nil
-			stopCmd(e.cmd, 3*time.Second)
-			e.cmd = nil
-			return fmt.Errorf("third ss-redir start failed: %w", err)
-		}
-	} else {
-		_ = os.Remove(engineDir + "/config-3.yaml")
+	for i := len(connections); i < len(slotPaths); i++ {
+		// Do not let speed-test helpers mistake a stale configuration for an
+		// active authenticated session.
+		_ = os.Remove(slotPaths[i])
 	}
+
+	e.procs = started
+	e.ports = append([]int(nil), slotPorts[:len(connections)]...)
 	e.connected = true
 	e.lineName = conn.LineName
 	e.lineID = conn.LineID
 	e.server = boot.Server
 	e.servers = nil
+	e.endpoints = nil
 	e.sessionLines = nil
 	for i, connection := range connections {
 		if selected := selectedBoot(connection); selected != nil {
 			e.servers = append(e.servers, selected.Server)
+			e.endpoints = append(e.endpoints, net.JoinHostPort(selected.Server, strconv.Itoa(selected.Port)))
 		}
 		e.sessionLines = append(e.sessionLines, sessionLineStatus{Slot: i + 1, LineID: connection.LineID, LineName: connection.LineName})
 	}
@@ -375,6 +430,18 @@ func (e *engine) serverAddresses() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]string(nil), e.servers...)
+}
+
+func (e *engine) endpointAddresses() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.endpoints...)
+}
+
+func (e *engine) listenPorts() []int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]int(nil), e.ports...)
 }
 
 func (e *engine) sessionLineStatuses() []sessionLineStatus {
@@ -389,36 +456,25 @@ func (e *engine) lineInfo() (int, string) {
 	return e.lineID, e.lineName
 }
 
-func stopCmd(cmd *exec.Cmd, timeout time.Duration) {
-	if cmd == nil || cmd.Process == nil {
-		return
+func (e *engine) stopLocked() {
+	for _, p := range e.procs {
+		stopManagedProc(p, 3*time.Second)
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
-		<-done
-	}
-}
-
-func (e *engine) stop() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	stopCmd(e.cmd, 3*time.Second)
-	e.cmd = nil
-	stopCmd(e.cmd2, 3*time.Second)
-	e.cmd2 = nil
-	stopCmd(e.cmd3, 3*time.Second)
-	e.cmd3 = nil
+	e.procs = nil
+	e.ports = nil
+	e.endpoints = nil
 	e.connected = false
 	e.lineName = ""
 	e.lineID = 0
 	e.server = ""
 	e.servers = nil
 	e.sessionLines = nil
+}
+
+func (e *engine) stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopLocked()
 }
 
 func (e *engine) isRunning() bool {
@@ -430,16 +486,15 @@ func (e *engine) isRunning() bool {
 func (e *engine) isDualRunning() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.cmd != nil && e.cmd.Process != nil && e.cmd.Process.Signal(syscall.Signal(0)) == nil &&
-		e.cmd2 != nil && e.cmd2.Process != nil && e.cmd2.Process.Signal(syscall.Signal(0)) == nil
+	return len(e.procs) >= 2 && e.procs[0].isAlive() && e.procs[1].isAlive()
 }
 
 func (e *engine) activeSessionCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	count := 0
-	for _, cmd := range []*exec.Cmd{e.cmd, e.cmd2, e.cmd3} {
-		if cmd != nil && cmd.Process != nil && cmd.Process.Signal(syscall.Signal(0)) == nil {
+	for _, p := range e.procs {
+		if p.isAlive() {
 			count++
 		}
 	}
@@ -447,16 +502,15 @@ func (e *engine) activeSessionCount() int {
 }
 
 func (e *engine) isRunningLocked() bool {
-	if e.cmd == nil || e.cmd.Process == nil {
+	if len(e.procs) == 0 {
 		return false
 	}
-	if e.cmd.Process.Signal(syscall.Signal(0)) != nil {
-		return false
+	for _, p := range e.procs {
+		if !p.isAlive() {
+			return false
+		}
 	}
-	if e.cmd2 != nil && e.cmd2.Process != nil && e.cmd2.Process.Signal(syscall.Signal(0)) != nil {
-		return false
-	}
-	return e.cmd3 == nil || e.cmd3.Process == nil || e.cmd3.Process.Signal(syscall.Signal(0)) == nil
+	return true
 }
 
 // supervise restarts the engine if it died while we are still connected.
@@ -467,9 +521,12 @@ func (e *engine) supervise(onRestart func()) {
 		e.mu.Lock()
 		connected := e.connected
 		running := e.isRunningLocked()
-		last := e.cmd
+		hasProcs := len(e.procs) > 0
+		if connected && !running && hasProcs {
+			e.stopLocked()
+		}
 		e.mu.Unlock()
-		if connected && !running && last != nil {
+		if connected && !running && hasProcs {
 			logf("engine died, requesting restart")
 			onRestart()
 		}

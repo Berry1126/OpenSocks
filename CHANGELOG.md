@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.17
+
+### Connection reliability & health recovery
+
+- Replaced raw `Signal(0)` process checks with continuously reaped `managedProc` handles (`cmd.Wait()` goroutine + `done` channel) so exited `ss-redir` children never linger as Linux zombies reporting false "connected" state.
+- Added pre-start partial-process cleanup and 150ms startup liveness checks to prevent `address already in use` errors and silent immediate exits.
+- Added periodic local listener + upstream server TCP health probes, 30-second one-way blackhole stall detection (`>= 64 KiB` outbound with `0 B` inbound), automatic orphaned `nftables` teardown when the engine is down, and manual-disconnect tracking so `autoRouteWatchdog` does not fight explicit disconnects.
+
 ## 0.2.16
 
 ### OpenWrt packaging & auto-update fixes

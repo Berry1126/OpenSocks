@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCredentialStoreUsesRootOnlyPermissions(t *testing.T) {
@@ -383,5 +385,77 @@ func TestRulesFileOverrideAndExternalDomains(t *testing.T) {
 	groups := serviceGroupsForDNSNames([]string{"edge.svc.example.net"})
 	if len(groups) != 1 || groups[0] != "custom_svc" {
 		t.Fatalf("groups = %v, want [custom_svc]", groups)
+	}
+}
+
+func TestManagedProcDetectsExitImmediately(t *testing.T) {
+	cmd := exec.Command("go", "version")
+	proc, err := startManagedProc(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for managedProc exit")
+	}
+	if proc.isAlive() {
+		t.Fatal("expected exited managedProc to report isAlive() == false")
+	}
+	stopManagedProc(proc, time.Second)
+}
+
+func TestControllerManualDisconnectPreventsAutoReconnectState(t *testing.T) {
+	ctl := newController(&settings{})
+	ctl.teardownUnhealthy("upstream unreachable")
+	if ctl.isManualDisconnect() {
+		t.Fatal("teardownUnhealthy must not set manualDisconnect")
+	}
+	if ctl.healthError() != "upstream unreachable" {
+		t.Fatalf("healthError = %q, want upstream unreachable", ctl.healthError())
+	}
+
+	ctl.setManualDisconnect(true)
+	if !ctl.isManualDisconnect() {
+		t.Fatal("expected manualDisconnect == true")
+	}
+	ctl.setHealthError("")
+	if ctl.healthError() != "" {
+		t.Fatalf("expected cleared healthError, got %q", ctl.healthError())
+	}
+}
+
+func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
+	localLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localLn.Close()
+	localPort := localLn.Addr().(*net.TCPAddr).Port
+
+	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamAddr := upstreamLn.Addr().String()
+
+	proc := &managedProc{done: make(chan struct{})}
+	defer close(proc.done)
+
+	ctl := newController(&settings{})
+	ctl.engine.mu.Lock()
+	ctl.engine.procs = []*managedProc{proc}
+	ctl.engine.ports = []int{localPort}
+	ctl.engine.endpoints = []string{upstreamAddr}
+	ctl.engine.connected = true
+	ctl.engine.mu.Unlock()
+
+	if err := ctl.probeConnectionHealth(); err != nil {
+		t.Fatalf("probeConnectionHealth failed with reachable local+upstream: %v", err)
+	}
+
+	_ = upstreamLn.Close()
+	if err := ctl.probeConnectionHealth(); err == nil {
+		t.Fatal("expected probeConnectionHealth error when upstream endpoint is closed")
 	}
 }

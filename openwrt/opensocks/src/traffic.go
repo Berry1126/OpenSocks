@@ -198,3 +198,9 @@ func trafficStats() map[string]any {
 	d := trafficState.Data
 	return map[string]any{"up_bytes": d.Up, "down_bytes": d.Down, "total_bytes": d.Up + d.Down, "up_bps": trafficState.UpRate, "down_bps": trafficState.DownRate, "total_bps": trafficState.UpRate + trafficState.DownRate, "services": d.Services, "updated_at": d.UpdatedAt}
 }
+
+func trafficTotalsSnapshot() (uint64, uint64) {
+	trafficState.Lock()
+	defer trafficState.Unlock()
+	return trafficState.Data.Up, trafficState.Data.Down
+}

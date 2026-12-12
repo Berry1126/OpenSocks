@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"sort"
@@ -62,16 +63,43 @@ func (c *controller) setupNetwork(mode string) (*setupResult, error) {
 // It is invoked by the local control API (server.go).
 
 type controller struct {
-	api       *apiClient
-	engine    *engine
-	cfg       *settings
-	apiMu     sync.RWMutex
-	authMu    sync.Mutex
-	connectMu sync.Mutex
-	cfgMu     sync.RWMutex
-	linesMu   sync.RWMutex
-	lines     []line
-	lastAuth  time.Time
+	api              *apiClient
+	engine           *engine
+	cfg              *settings
+	apiMu            sync.RWMutex
+	authMu           sync.Mutex
+	connectMu        sync.Mutex
+	cfgMu            sync.RWMutex
+	linesMu          sync.RWMutex
+	stateMu          sync.Mutex
+	manualDisconnect bool
+	healthErr        string
+	lines            []line
+	lastAuth         time.Time
+}
+
+func (c *controller) setManualDisconnect(v bool) {
+	c.stateMu.Lock()
+	c.manualDisconnect = v
+	c.stateMu.Unlock()
+}
+
+func (c *controller) isManualDisconnect() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.manualDisconnect
+}
+
+func (c *controller) setHealthError(reason string) {
+	c.stateMu.Lock()
+	c.healthErr = reason
+	c.stateMu.Unlock()
+}
+
+func (c *controller) healthError() string {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.healthErr
 }
 
 func newController(cfg *settings) *controller {
@@ -391,7 +419,7 @@ func (c *controller) connect(wantID int) error {
 	}
 	if c.engine.isRunning() {
 		currentLineID, _ := c.engine.lineInfo()
-		if wantID <= 0 || wantID == currentLineID {
+		if (wantID <= 0 || wantID == currentLineID) && c.healthError() == "" {
 			return nil
 		}
 		logf("switching server from line %d to line %d", currentLineID, wantID)
@@ -466,6 +494,8 @@ func (c *controller) connect(wantID int) error {
 		saveSetting("selected_line_id", fmt.Sprint(connectedLine.ID))
 		c.refreshSettings()
 	}
+	c.setManualDisconnect(false)
+	c.setHealthError("")
 	return nil
 }
 
@@ -480,9 +510,40 @@ func (c *controller) reconnect(historyID string) error {
 func (c *controller) disconnect() error {
 	c.connectMu.Lock()
 	defer c.connectMu.Unlock()
+	c.setManualDisconnect(true)
+	c.setHealthError("")
 	c.refreshSettings()
 	c.engine.stop()
 	teardownRedirect()
+	return nil
+}
+
+func (c *controller) teardownUnhealthy(reason string) {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	c.setHealthError(reason)
+	c.engine.stop()
+	teardownRedirect()
+}
+
+func (c *controller) probeConnectionHealth() error {
+	if !c.engine.isRunning() {
+		return fmt.Errorf("proxy engine is not running")
+	}
+	for _, port := range c.engine.listenPorts() {
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		if err != nil {
+			return fmt.Errorf("local proxy listener :%d unreachable: %w", port, err)
+		}
+		_ = conn.Close()
+	}
+	for _, endpoint := range c.engine.endpointAddresses() {
+		conn, err := net.DialTimeout("tcp", endpoint, 3*time.Second)
+		if err != nil {
+			return fmt.Errorf("upstream proxy %s unreachable: %w", endpoint, err)
+		}
+		_ = conn.Close()
+	}
 	return nil
 }
 
@@ -493,8 +554,12 @@ func (c *controller) status() map[string]any {
 	acc := loadAccount()
 	lanDevice, routingApplied := networkIntegrationState()
 	lineID, lineName := c.engine.lineInfo()
+	running := c.engine.isRunning()
+	healthErr := c.healthError()
 	return map[string]any{
-		"running":            c.engine.isRunning(),
+		"running":            running,
+		"healthy":            running && healthErr == "",
+		"healthError":        healthErr,
 		"lineID":             lineID,
 		"lineName":           lineName,
 		"token":              cfg.Token != "",
@@ -540,6 +605,19 @@ func (c *controller) autoRouteWatchdog() {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	backoff, nextAttempt := 10*time.Second, time.Time{}
+	var (
+		tickCount     int
+		probeFailures int
+		stallTicks    int
+		prevUp        uint64
+		prevDown      uint64
+		haveSample    bool
+	)
+	resetHealth := func() {
+		probeFailures = 0
+		stallTicks = 0
+		haveSample = false
+	}
 	for range ticker.C {
 		if currentSpeedJob().Running {
 			continue
@@ -547,10 +625,16 @@ func (c *controller) autoRouteWatchdog() {
 		c.refreshSettings()
 		cfg := c.currentSettings()
 		if !cfg.AutoRoute {
+			resetHealth()
 			continue
 		}
 		if !c.engine.isRunning() {
-			if time.Now().Before(nextAttempt) {
+			resetHealth()
+			if _, applied := networkIntegrationState(); applied {
+				logf("engine stopped while routing rules were still active; clearing orphaned nftables rules")
+				teardownRedirect()
+			}
+			if c.isManualDisconnect() || time.Now().Before(nextAttempt) {
 				continue
 			}
 			if c.loggedIn() {
@@ -571,6 +655,38 @@ func (c *controller) autoRouteWatchdog() {
 		if c.engine.isRunning() && !applied {
 			if err := setupRedirect(cfg.Mode, c.engine.serverAddresses(), c.engine.activeSessionCount()); err != nil {
 				logf("automatic routing recovery failed: %v", err)
+			}
+		}
+
+		tickCount++
+		if tickCount%3 == 0 {
+			if err := c.probeConnectionHealth(); err != nil {
+				probeFailures++
+				logf("connection health check failed (%d/2): %v", probeFailures, err)
+				if probeFailures >= 2 {
+					c.teardownUnhealthy(err.Error())
+					resetHealth()
+					continue
+				}
+			} else {
+				probeFailures = 0
+			}
+		}
+
+		curUp, curDown := trafficTotalsSnapshot()
+		if !haveSample || curUp < prevUp || curDown < prevDown {
+			prevUp, prevDown, haveSample = curUp, curDown, true
+			stallTicks = 0
+		} else if curDown > prevDown {
+			prevUp, prevDown = curUp, curDown
+			stallTicks = 0
+		} else if curUp-prevUp >= 64<<10 {
+			stallTicks++
+			if stallTicks >= 3 {
+				logf("upstream session stalled (%d KiB outbound, 0 B inbound over 30s); triggering recovery", (curUp-prevUp)>>10)
+				c.teardownUnhealthy("upstream session stalled (no return traffic)")
+				resetHealth()
+				continue
 			}
 		}
 	}
