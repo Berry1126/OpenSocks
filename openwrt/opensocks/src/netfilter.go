@@ -53,7 +53,8 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	serviceIPs := map[string][]string{}
 	var groups []serviceGroup
 	if mode != "global" {
-		refreshRoutingRules(cfg)
+		refreshLocalRules(cfg)
+		go refreshRoutingRules(cfg)
 		groups = currentServiceGroups()
 		var err error
 		cidrs, err = loadChinaRoutes(cfg)

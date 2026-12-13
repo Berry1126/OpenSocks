@@ -245,10 +245,15 @@ func (c *controller) reauthenticate() error {
 	logf("session expired; automatically renewing the saved session")
 	api := c.apiClient()
 	api.clearAuth()
-	session, err := api.login(loginRequest{
+	req := loginRequest{
 		AuthBy: creds.AuthBy, AuthType: creds.AuthType, Username: creds.Username,
 		Password: creds.Password, Email: creds.Email, Phone: creds.Phone, CC: creds.CC,
-	})
+	}
+	if c.currentSettings().SessionCount > 1 {
+		autokick := 0
+		req.Autokick = &autokick
+	}
+	session, err := api.login(req)
 	if err != nil {
 		return fmt.Errorf("automatic login failed: %w", err)
 	}
@@ -531,20 +536,26 @@ func (c *controller) probeConnectionHealth() error {
 		return fmt.Errorf("proxy engine is not running")
 	}
 	for _, port := range c.engine.listenPorts() {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second)
 		if err != nil {
 			return fmt.Errorf("local proxy listener :%d unreachable: %w", port, err)
 		}
 		_ = conn.Close()
 	}
-	for _, endpoint := range c.engine.endpointAddresses() {
-		conn, err := net.DialTimeout("tcp", endpoint, 3*time.Second)
-		if err != nil {
-			return fmt.Errorf("upstream proxy %s unreachable: %w", endpoint, err)
-		}
-		_ = conn.Close()
+	endpoints := c.engine.endpointAddresses()
+	if len(endpoints) == 0 {
+		return nil
 	}
-	return nil
+	var lastErr error
+	for _, endpoint := range endpoints {
+		conn, err := net.DialTimeout("tcp", endpoint, 6*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("upstream proxy unreachable: %w", lastErr)
 }
 
 // status returns the current state for the web UI.
@@ -606,17 +617,20 @@ func (c *controller) autoRouteWatchdog() {
 	defer ticker.Stop()
 	backoff, nextAttempt := 10*time.Second, time.Time{}
 	var (
-		tickCount     int
-		probeFailures int
-		stallTicks    int
-		prevUp        uint64
-		prevDown      uint64
-		haveSample    bool
+		tickCount       int
+		probeFailures   int
+		stallTicks      int
+		prevUp          uint64
+		prevDown        uint64
+		haveSample      bool
+		lastProbeDown   uint64
+		haveProbeSample bool
 	)
 	resetHealth := func() {
 		probeFailures = 0
 		stallTicks = 0
 		haveSample = false
+		haveProbeSample = false
 	}
 	for range ticker.C {
 		if currentSpeedJob().Running {
@@ -660,10 +674,13 @@ func (c *controller) autoRouteWatchdog() {
 
 		tickCount++
 		if tickCount%3 == 0 {
-			if err := c.probeConnectionHealth(); err != nil {
+			_, curDown := trafficTotalsSnapshot()
+			if haveProbeSample && curDown > lastProbeDown {
+				probeFailures = 0
+			} else if err := c.probeConnectionHealth(); err != nil {
 				probeFailures++
-				logf("connection health check failed (%d/2): %v", probeFailures, err)
-				if probeFailures >= 2 {
+				logf("connection health check failed (%d/3): %v", probeFailures, err)
+				if probeFailures >= 3 {
 					c.teardownUnhealthy(err.Error())
 					resetHealth()
 					continue
@@ -671,6 +688,7 @@ func (c *controller) autoRouteWatchdog() {
 			} else {
 				probeFailures = 0
 			}
+			lastProbeDown, haveProbeSample = curDown, true
 		}
 
 		curUp, curDown := trafficTotalsSnapshot()
@@ -680,7 +698,7 @@ func (c *controller) autoRouteWatchdog() {
 		} else if curDown > prevDown {
 			prevUp, prevDown = curUp, curDown
 			stallTicks = 0
-		} else if curUp-prevUp >= 64<<10 {
+		} else if curUp-prevUp >= 128<<10 {
 			stallTicks++
 			if stallTicks >= 3 {
 				logf("upstream session stalled (%d KiB outbound, 0 B inbound over 30s); triggering recovery", (curUp-prevUp)>>10)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.18
+
+### Connection stability & multi-session fixes
+
+- Fixed false-positive `probeConnectionHealth()` disconnects in multi-session mode (6s upstream timeout, only fail when all upstream slots are unreachable for 3 consecutive checks, and skip upstream dial probes while inbound traffic is actively flowing).
+- Set `autokick=0` in `reauthenticate()` when `session_count > 1` so renewing the primary session does not kick secondary sessions on Transocks.
+- Made external China domain list refresh asynchronous in `setupRedirect()` so connecting and routing recovery never block on remote HTTP downloads.
+
 ## 0.2.17
 
 ### Connection reliability & health recovery

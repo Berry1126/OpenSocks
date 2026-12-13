@@ -454,8 +454,16 @@ func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
 		t.Fatalf("probeConnectionHealth failed with reachable local+upstream: %v", err)
 	}
 
+	// Dual-session partial reachability: 1 reachable + 1 closed must still succeed.
+	ctl.engine.mu.Lock()
+	ctl.engine.endpoints = []string{upstreamAddr, "127.0.0.1:1"}
+	ctl.engine.mu.Unlock()
+	if err := ctl.probeConnectionHealth(); err != nil {
+		t.Fatalf("probeConnectionHealth failed with one reachable upstream in multi-session: %v", err)
+	}
+
 	_ = upstreamLn.Close()
 	if err := ctl.probeConnectionHealth(); err == nil {
-		t.Fatal("expected probeConnectionHealth error when upstream endpoint is closed")
+		t.Fatal("expected probeConnectionHealth error when all upstream endpoints are closed")
 	}
 }

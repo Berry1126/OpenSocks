@@ -331,6 +331,24 @@ func loadExternalChinaDomains(cfg *settings) ([]uint64, error) {
 	return parsed, nil
 }
 
+func refreshLocalRules(cfg *settings) {
+	if cfg == nil {
+		cfg = readSettings()
+	}
+	merged := defaultRules
+	if override, ok := loadRulesOverride(cfg.RulesFile); ok {
+		merged = mergeRules(merged, override)
+	}
+	rulesMu.Lock()
+	var cachedExternal []uint64
+	if externalDomainsCache.url == strings.TrimSpace(cfg.ChinaDomainsURL) &&
+		externalDomainsCache.sha256 == strings.ToLower(strings.TrimSpace(cfg.ChinaDomainsSHA256)) {
+		cachedExternal = externalDomainsCache.hashes
+	}
+	applyRoutingRulesLocked(merged, cachedExternal)
+	rulesMu.Unlock()
+}
+
 func refreshRoutingRules(cfg *settings) {
 	if cfg == nil {
 		cfg = readSettings()
