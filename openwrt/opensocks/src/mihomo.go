@@ -82,11 +82,18 @@ func stopManagedProc(p *managedProc, timeout time.Duration) {
 	}
 }
 
+type proxySlotConfig struct {
+	Endpoint string
+	Method   string
+	Password string
+}
+
 type engine struct {
 	mu           sync.Mutex
 	procs        []*managedProc
 	ports        []int
 	endpoints    []string
+	slotConfigs  []proxySlotConfig
 	connected    bool
 	lineName     string
 	lineID       int
@@ -415,11 +422,18 @@ func (e *engine) startConnections(connections ...*connectResponse) error {
 	e.server = boot.Server
 	e.servers = nil
 	e.endpoints = nil
+	e.slotConfigs = nil
 	e.sessionLines = nil
 	for i, connection := range connections {
 		if selected := selectedBoot(connection); selected != nil {
+			endpoint := net.JoinHostPort(selected.Server, strconv.Itoa(selected.Port))
 			e.servers = append(e.servers, selected.Server)
-			e.endpoints = append(e.endpoints, net.JoinHostPort(selected.Server, strconv.Itoa(selected.Port)))
+			e.endpoints = append(e.endpoints, endpoint)
+			e.slotConfigs = append(e.slotConfigs, proxySlotConfig{
+				Endpoint: endpoint,
+				Method:   selected.Method,
+				Password: selected.Password,
+			})
 		}
 		e.sessionLines = append(e.sessionLines, sessionLineStatus{Slot: i + 1, LineID: connection.LineID, LineName: connection.LineName})
 	}
@@ -436,6 +450,12 @@ func (e *engine) endpointAddresses() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return append([]string(nil), e.endpoints...)
+}
+
+func (e *engine) activeSlotConfigs() []proxySlotConfig {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]proxySlotConfig(nil), e.slotConfigs...)
 }
 
 func (e *engine) listenPorts() []int {
@@ -463,6 +483,7 @@ func (e *engine) stopLocked() {
 	e.procs = nil
 	e.ports = nil
 	e.endpoints = nil
+	e.slotConfigs = nil
 	e.connected = false
 	e.lineName = ""
 	e.lineID = 0

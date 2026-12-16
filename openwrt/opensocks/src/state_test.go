@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -425,6 +430,134 @@ func TestControllerManualDisconnectPreventsAutoReconnectState(t *testing.T) {
 	}
 }
 
+func startMockShadowsocksCFBServer(t *testing.T, method, password string) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		key := evpBytesToKey(password, cfbsKeySize(method))
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return
+		}
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+				clientIV := make([]byte, aes.BlockSize)
+				if _, err := io.ReadFull(c, clientIV); err != nil {
+					return
+				}
+				dec := cipher.NewCFBDecrypter(block, clientIV)
+				buf := make([]byte, 256)
+				var plain bytes.Buffer
+				for !bytes.Contains(plain.Bytes(), []byte("\r\n\r\n")) {
+					n, err := c.Read(buf)
+					if n > 0 {
+						chunk := make([]byte, n)
+						dec.XORKeyStream(chunk, buf[:n])
+						plain.Write(chunk)
+					}
+					if err != nil {
+						return
+					}
+				}
+				if plain.Bytes()[0] != 0x03 {
+					return
+				}
+				serverIV := make([]byte, aes.BlockSize)
+				if _, err := io.ReadFull(rand.Reader, serverIV); err != nil {
+					return
+				}
+				resp := []byte("HTTP/1.1 204 No Content\r\n\r\n")
+				out := make([]byte, aes.BlockSize+len(resp))
+				copy(out, serverIV)
+				cipher.NewCFBEncrypter(block, serverIV).XORKeyStream(out[aes.BlockSize:], resp)
+				_, _ = c.Write(out)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func TestEVPMD5KeyDerivation(t *testing.T) {
+	if got := cfbsKeySize("AES-256-CFB"); got != 32 {
+		t.Fatalf("cfbsKeySize(AES-256-CFB) = %d, want 32", got)
+	}
+	if got := cfbsKeySize("chacha20-ietf-poly1305"); got != 0 {
+		t.Fatalf("cfbsKeySize(chacha20) = %d, want 0", got)
+	}
+	key16 := evpBytesToKey("foobar", 16)
+	if hex.EncodeToString(key16) != "3858f62230ac3c915f300c664312c63f" {
+		t.Fatalf("evpBytesToKey(foobar, 16) = %x", key16)
+	}
+	key32 := evpBytesToKey("foobar", 32)
+	if len(key32) != 32 || !bytes.Equal(key32[:16], key16) {
+		t.Fatalf("evpBytesToKey(foobar, 32) invalid: %x", key32)
+	}
+}
+
+func TestProbeShadowsocksEndpointSucceedsOnValidCFBReply(t *testing.T) {
+	addr, stop := startMockShadowsocksCFBServer(t, "aes-256-cfb", "test-pass")
+	defer stop()
+
+	if err := probeShadowsocksEndpoint(proxySlotConfig{
+		Endpoint: addr,
+		Method:   "aes-256-cfb",
+		Password: "test-pass",
+	}, 2*time.Second); err != nil {
+		t.Fatalf("probeShadowsocksEndpoint failed on valid CFB server: %v", err)
+	}
+
+	if err := probeShadowsocksEndpoint(proxySlotConfig{
+		Endpoint: addr,
+		Method:   "aes-256-cfb",
+		Password: "wrong-pass",
+	}, 2*time.Second); err == nil {
+		t.Fatal("expected probeShadowsocksEndpoint error with wrong password")
+	}
+}
+
+func TestProbeShadowsocksEndpointDetectsReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.Close()
+		}
+	}()
+
+	err = probeShadowsocksEndpoint(proxySlotConfig{
+		Endpoint: ln.Addr().String(),
+		Method:   "aes-256-cfb",
+		Password: "test-pass",
+	}, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected probeShadowsocksEndpoint error when server resets connection after TCP handshake")
+	}
+}
+
 func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
 	localLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -433,11 +566,9 @@ func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
 	defer localLn.Close()
 	localPort := localLn.Addr().(*net.TCPAddr).Port
 
-	upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	upstreamAddr := upstreamLn.Addr().String()
+	upstreamAddr, stopUpstream := startMockShadowsocksCFBServer(t, "aes-256-cfb", "slot-pass")
+	defer stopUpstream()
+	slot1 := proxySlotConfig{Endpoint: upstreamAddr, Method: "aes-256-cfb", Password: "slot-pass"}
 
 	proc := &managedProc{done: make(chan struct{})}
 	defer close(proc.done)
@@ -447,6 +578,7 @@ func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
 	ctl.engine.procs = []*managedProc{proc}
 	ctl.engine.ports = []int{localPort}
 	ctl.engine.endpoints = []string{upstreamAddr}
+	ctl.engine.slotConfigs = []proxySlotConfig{slot1}
 	ctl.engine.connected = true
 	ctl.engine.mu.Unlock()
 
@@ -454,16 +586,21 @@ func TestProbeConnectionHealthDetectsUnreachableEndpoint(t *testing.T) {
 		t.Fatalf("probeConnectionHealth failed with reachable local+upstream: %v", err)
 	}
 
-	// Dual-session partial reachability: 1 reachable + 1 closed must still succeed.
+	// Dual-session strict health check: 1 reachable + 1 dead slot must fail.
 	ctl.engine.mu.Lock()
 	ctl.engine.endpoints = []string{upstreamAddr, "127.0.0.1:1"}
+	ctl.engine.slotConfigs = []proxySlotConfig{slot1, {Endpoint: "127.0.0.1:1", Method: "aes-256-cfb", Password: "slot-pass"}}
 	ctl.engine.mu.Unlock()
-	if err := ctl.probeConnectionHealth(); err != nil {
-		t.Fatalf("probeConnectionHealth failed with one reachable upstream in multi-session: %v", err)
+	if err := ctl.probeConnectionHealth(); err == nil {
+		t.Fatal("expected probeConnectionHealth error when one slot in multi-session is dead")
 	}
 
-	_ = upstreamLn.Close()
+	stopUpstream()
+	ctl.engine.mu.Lock()
+	ctl.engine.endpoints = []string{upstreamAddr}
+	ctl.engine.slotConfigs = []proxySlotConfig{slot1}
+	ctl.engine.mu.Unlock()
 	if err := ctl.probeConnectionHealth(); err == nil {
-		t.Fatal("expected probeConnectionHealth error when all upstream endpoints are closed")
+		t.Fatal("expected probeConnectionHealth error when upstream endpoint is closed")
 	}
 }

@@ -542,20 +542,21 @@ func (c *controller) probeConnectionHealth() error {
 		}
 		_ = conn.Close()
 	}
-	endpoints := c.engine.endpointAddresses()
-	if len(endpoints) == 0 {
+	slots := c.engine.activeSlotConfigs()
+	if len(slots) == 0 {
+		for _, endpoint := range c.engine.endpointAddresses() {
+			if err := probeShadowsocksEndpoint(proxySlotConfig{Endpoint: endpoint}, 6*time.Second); err != nil {
+				return fmt.Errorf("upstream proxy %s unreachable: %w", endpoint, err)
+			}
+		}
 		return nil
 	}
-	var lastErr error
-	for _, endpoint := range endpoints {
-		conn, err := net.DialTimeout("tcp", endpoint, 6*time.Second)
-		if err == nil {
-			_ = conn.Close()
-			return nil
+	for _, slot := range slots {
+		if err := probeShadowsocksEndpoint(slot, 6*time.Second); err != nil {
+			return fmt.Errorf("upstream proxy %s unhealthy: %w", slot.Endpoint, err)
 		}
-		lastErr = err
 	}
-	return fmt.Errorf("upstream proxy unreachable: %w", lastErr)
+	return nil
 }
 
 // status returns the current state for the web UI.
@@ -672,10 +673,11 @@ func (c *controller) autoRouteWatchdog() {
 			}
 		}
 
+		const minHealthyInboundBytes uint64 = 8 << 10
 		tickCount++
 		if tickCount%3 == 0 {
 			_, curDown := trafficTotalsSnapshot()
-			if haveProbeSample && curDown > lastProbeDown {
+			if probeFailures == 0 && haveProbeSample && curDown >= lastProbeDown && curDown-lastProbeDown >= minHealthyInboundBytes {
 				probeFailures = 0
 			} else if err := c.probeConnectionHealth(); err != nil {
 				probeFailures++
@@ -695,13 +697,13 @@ func (c *controller) autoRouteWatchdog() {
 		if !haveSample || curUp < prevUp || curDown < prevDown {
 			prevUp, prevDown, haveSample = curUp, curDown, true
 			stallTicks = 0
-		} else if curDown > prevDown {
+		} else if curDown >= prevDown && curDown-prevDown >= 4<<10 {
 			prevUp, prevDown = curUp, curDown
 			stallTicks = 0
-		} else if curUp-prevUp >= 128<<10 {
+		} else if curUp-prevUp >= 64<<10 {
 			stallTicks++
 			if stallTicks >= 3 {
-				logf("upstream session stalled (%d KiB outbound, 0 B inbound over 30s); triggering recovery", (curUp-prevUp)>>10)
+				logf("upstream session stalled (%d KiB outbound, %d B inbound over 30s); triggering recovery", (curUp-prevUp)>>10, curDown-prevDown)
 				c.teardownUnhealthy("upstream session stalled (no return traffic)")
 				resetHealth()
 				continue

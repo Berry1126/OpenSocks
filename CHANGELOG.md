@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.19
+
+### End-to-end Shadowsocks probing & watchdog fixes
+
+- Replaced plain TCP health checks in `probeConnectionHealth()` with `probeShadowsocksEndpoint()` (`ss_probe.go`), verifying real CFB handshake + HTTP response on every active session slot instead of passing when only one slot accepts TCP SYN.
+- Hardened `autoRouteWatchdog()` with a minimum inbound byte threshold (`8 KiB` for probe skip, `4 KiB` for stall reset, never skip when `probeFailures > 0`, and trigger recovery at `64 KiB` outbound / `< 4 KiB` inbound over 30s) so 40-byte TCP RST packets cannot reset failure or stall counters.
+
 ## 0.2.18
 
 ### Connection stability & multi-session fixes
