@@ -32,7 +32,13 @@ jobs:
           cache: false
 
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential ca-certificates cmake git gzip tar
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential ca-certificates cmake git gzip tar lua5.1
+
+      - name: Test LuCI and launcher behavior
+        run: |
+          node tests/luci-status.js
+          lua5.1 tests/luci-timeout.lua
+          sh tests/launcher.sh
 
       - name: Run Go vet and unit tests
         run: |
@@ -98,6 +104,9 @@ jobs:
             RELEASE="$RELEASE" \
             ./tools/build-release.sh
           fi
+
+      - name: Test generated first-boot defaults
+        run: sh tests/first-boot.sh "$RUNNER_TEMP/opensocks-release"
 
       - name: Verify opkg feed
         env:

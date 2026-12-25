@@ -28,7 +28,7 @@ function index()
 end
 
 local function daemon_base()
-    local port = tonumber(uci:get("opensocks", "settings", "control_port")) or 9091
+    local port = tonumber((uci:get("opensocks", "settings", "control_port"))) or 9091
     if port < 1 or port > 65535 then port = 9091 end
     return "http://127.0.0.1:" .. tostring(port)
 end
@@ -46,13 +46,21 @@ local function stringify(v)
 end
 
 -- Proxy a JSON request to the local daemon (server-side, avoids CORS).
+local script_timeout = tonumber((uci:get("uhttpd", "main", "script_timeout"))) or 60
+local request_budget = math.max(1, script_timeout - 5)
+
 local function daemon_request(method, path, payload, timeout)
-    local cmd = "/usr/bin/curl -sS -m " .. tostring(timeout or 30) .. " -X " .. method
+    -- Leave enough time for LuCI to return JSON before uHTTPd kills the CGI.
+    timeout = math.min(timeout or 30, request_budget)
+    local cmd = "/usr/bin/curl -sS -m " .. tostring(timeout) .. " -X " .. method
     if payload then
         cmd = cmd .. " -d " .. shquote(payload)
     end
     cmd = cmd .. " " .. shquote(daemon_base() .. path)
-    local out = luci.sys.exec(cmd)
+    local out = luci.sys.exec(cmd .. " || printf '\\nCURL_EXIT=%s' \"$?\"")
+    if out and out:match("CURL_EXIT=28$") then
+        return { ok = false, error = "OpenSocks request timed out after " .. timeout .. "s" }
+    end
     local ok, parsed = pcall(jsonc.parse, out)
     if ok and parsed then
         return parsed
@@ -197,8 +205,9 @@ function action_settings()
             exclude_cidrs = req.exclude_cidrs,
         })))
     else
-        local data = daemon_request("GET", "/settings", nil)
-        local pairing = daemon_request("GET", "/mobile/pairing", nil)
+        local half = math.max(1, math.floor(request_budget / 2))
+        local data = daemon_request("GET", "/settings", nil, half)
+        local pairing = daemon_request("GET", "/mobile/pairing", nil, half)
         if pairing and not pairing.error then
             data.mobileURL = pairing.url
             data.mobileToken = pairing.token

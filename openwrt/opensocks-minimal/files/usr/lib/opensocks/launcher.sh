@@ -87,13 +87,13 @@ valid_binary_url() {
 refresh_release_metadata() {
 	command -v usign >/dev/null 2>&1 || return 1
 	[ -n "$feed_key" ] && [ -s "$feed_key" ] || return 1
-	suffix="$(detect_binary_suffix)" || return 1
+	suffix="$binary_suffix"
 	rm -f "$dir/Packages.new" "$dir/Packages.sig.new"
-	wget -q -O "$dir/Packages.new" "$feed/Packages" || {
+	wget -q -t 1 -T 30 -O "$dir/Packages.new" "$feed/Packages" || {
 		rm -f "$dir/Packages.new" "$dir/Packages.sig.new"
 		return 1
 	}
-	wget -q -O "$dir/Packages.sig.new" "$feed/Packages.sig" || {
+	wget -q -t 1 -T 30 -O "$dir/Packages.sig.new" "$feed/Packages.sig" || {
 		rm -f "$dir/Packages.new" "$dir/Packages.sig.new"
 		return 1
 	}
@@ -101,8 +101,8 @@ refresh_release_metadata() {
 		rm -f "$dir/Packages.new" "$dir/Packages.sig.new"
 		return 1
 	}
-	mv "$dir/Packages.new" "$dir/Packages"
-	mv "$dir/Packages.sig.new" "$dir/Packages.sig"
+	mv "$dir/Packages.new" "$dir/Packages" || return 1
+	mv "$dir/Packages.sig.new" "$dir/Packages.sig" || return 1
 
 	# Prefer architecture-specific metadata. Only mipsle may use the legacy
 	# fields because releases before multi-architecture support were mipsle-only.
@@ -118,45 +118,48 @@ refresh_release_metadata() {
 	if ! valid_binary_url "$new_url" "$new_sha" "$expected_name"; then
 		return 1
 	fi
-	uci set opensocks.settings.binary_sha256="$new_sha"
-	uci set opensocks.settings.binary_url="$new_url"
-	uci commit opensocks
+	if [ "$sha" != "$new_sha" ] || [ "$url" != "$new_url" ]; then
+		uci set opensocks.settings.binary_sha256="$new_sha" &&
+			uci set opensocks.settings.binary_url="$new_url" &&
+			uci commit opensocks ||
+			echo "OpenSocks could not persist verified release metadata" >&2
+	fi
+	# Always use the signed pair together, including on read-only overlays.
+	sha="$new_sha"
+	url="$new_url"
 }
 
 download_and_verify() {
-	suffix="$1"
-	url="$(uci -q get opensocks.settings.binary_url)"
-	sha="$(uci -q get opensocks.settings.binary_sha256)"
 	[ -n "$url" ] && [ ${#sha} -eq 64 ] || return 1
 	case "$sha" in *[!0-9a-f]*) return 1;; esac
-	valid_binary_url "$url" "$sha" "opensocks-linux-${suffix}.gz" || return 1
-	rm -f "$archive.part" "$program.new"
-	wget -q -O "$archive.part" "$url" || return 1
-	[ "$(sha256sum "$archive.part" | awk '{print $1}')" = "$sha" ] || return 1
-	gzip -t "$archive.part" || return 1
-	mv "$archive.part" "$archive"
+	valid_binary_url "$url" "$sha" "opensocks-linux-${binary_suffix}.gz" || {
+		echo "OpenSocks binary URL does not match the configured feed and architecture" >&2
+		return 1
+	}
+	if [ ! -s "$archive" ] || [ "$(sha256sum "$archive" | awk '{print $1}')" != "$sha" ]; then
+		rm -f "$archive.part"
+		wget -q -t 1 -T 30 -O "$archive.part" "$url" || return 1
+		[ "$(sha256sum "$archive.part" | awk '{print $1}')" = "$sha" ] || return 1
+		mv "$archive.part" "$archive" || return 1
+	fi
+	# Only launch the bytes unpacked from the verified archive.
+	rm -f "$program.new"
 	gzip -dc "$archive" > "$program.new" || return 1
-	chmod 0755 "$program.new"
-	mv "$program.new" "$program"
+	[ -s "$program.new" ] && chmod 0755 "$program.new" && mv "$program.new" "$program"
 }
 
-mkdir -p "$dir"
+mkdir -p "$dir" || exit 1
 binary_suffix="$(detect_binary_suffix)" || {
 	echo "OpenSocks does not support CPU architecture: $(uname -m)" >&2
 	exit 1
 }
-refresh_release_metadata || true
-configured_sha="$(uci -q get opensocks.settings.binary_sha256)"
-configured_url="$(uci -q get opensocks.settings.binary_url)"
-valid_binary_url "$configured_url" "$configured_sha" "opensocks-linux-${binary_suffix}.gz" || {
-	echo "OpenSocks has no verified binary for CPU architecture: $(uname -m)" >&2
-	exit 1
-}
-if [ ! -s "$archive" ] || [ "$(sha256sum "$archive" 2>/dev/null | awk '{print $1}')" != "$configured_sha" ]; then
-	rm -f "$archive" "$program" "$program.new"
-fi
-while [ ! -x "$program" ]; do
-	download_and_verify "$binary_suffix" && break
+sha="$(uci -q get opensocks.settings.binary_sha256)"
+url="$(uci -q get opensocks.settings.binary_url)"
+while :; do
+	# WAN or the system clock may not be ready at boot. Refresh on every
+	# retry so a moving releases/latest URL cannot pin an obsolete hash.
+	refresh_release_metadata || true
+	download_and_verify && break
 	echo "OpenSocks download or verification failed; retrying in 30 seconds" >&2
 	sleep 30
 done

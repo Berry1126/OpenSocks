@@ -142,7 +142,7 @@ EOF
 		cat > "$daemon_control/postinst" <<'EOF'
 #!/bin/sh
 if [ -z "${IPKG_INSTROOT:-}" ]; then
-	/etc/init.d/opensocks enable
+	/etc/init.d/opensocks enable || exit 1
 	( sleep 2; /etc/init.d/opensocks start >/dev/null 2>&1 || true ) &
 fi
 exit 0
@@ -237,55 +237,10 @@ Maintainer: OpenSocks Developers
 Description: Minimal verified download-on-boot launcher for OpenSocks
 EOF
 printf '/etc/config/opensocks\n' > "$minimal_control/conffiles"
-cat > "$minimal_control/postinst" <<EOF
+cat > "$minimal_control/postinst" <<'EOF'
 #!/bin/sh
-[ -n "\${IPKG_INSTROOT:-}" ] && exit 0
-
-detect_suffix() {
-	case "\$(uname -m)" in
-		mipsel) printf '%s\n' mipsle ;;
-		mips)
-			if command -v hexdump >/dev/null 2>&1; then
-				elf_data="\$(hexdump -s 5 -n 1 -e '1/1 "%u"' /bin/busybox 2>/dev/null | tr -d ' \n')"
-			elif command -v od >/dev/null 2>&1; then
-				elf_data="\$(od -An -j 5 -N 1 -tu1 /bin/busybox 2>/dev/null | tr -d ' \n')"
-			else
-				return 1
-			fi
-			case "\$elf_data" in
-				1) printf '%s\n' mipsle ;;
-				2) printf '%s\n' mips ;;
-				*) return 1 ;;
-			esac
-			;;
-		mips64el) printf '%s\n' mips64le ;;
-		mips64) printf '%s\n' mips64 ;;
-		aarch64|arm64) printf '%s\n' arm64 ;;
-		armv7l|arm) printf '%s\n' arm ;;
-		armv6l) printf '%s\n' arm6 ;;
-		x86_64|amd64) printf '%s\n' amd64 ;;
-		i386|i486|i586|i686) printf '%s\n' 386 ;;
-		*) return 1 ;;
-	esac
-}
-
-_suffix="\$(detect_suffix 2>/dev/null)" || {
-	echo "OpenSocks does not support CPU architecture: \$(uname -m)" >&2
-	exit 1
-}
-_sha=''
-_url=''
-case "\${_suffix}" in${arch_postinst_case}
-esac
-[ -n "\${_sha}" ] && [ -n "\${_url}" ] || {
-	echo "This OpenSocks release has no binary for CPU architecture: \$(uname -m)" >&2
-	exit 1
-}
-
-uci set opensocks.settings.binary_url="\${_url}"
-uci set opensocks.settings.binary_sha256="\${_sha}"
-uci commit opensocks
-/etc/init.d/opensocks enable
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+sh /etc/uci-defaults/99-opensocks-enable || exit 1
 ( sleep 2; /etc/init.d/opensocks start >/dev/null 2>&1 || true ) &
 exit 0
 EOF
@@ -320,19 +275,40 @@ detect_suffix() {
 	esac
 }
 
-_suffix="\$(detect_suffix 2>/dev/null || true)"
+_suffix="\$(detect_suffix)" || exit 1
 _sha=''
 _url=''
 case "\${_suffix}" in${arch_postinst_case}
 esac
-if [ -n "\${_sha}" ] && [ -n "\${_url}" ]; then
-	uci set opensocks.settings.binary_url="\${_url}"
-	uci set opensocks.settings.binary_sha256="\${_sha}"
-	uci commit opensocks
-fi
-/etc/init.d/opensocks enable
-exit 0
+[ -n "\$_sha" ] && [ -n "\$_url" ] || {
+	echo "No OpenSocks binary for \$_suffix" >&2
+	exit 1
+}
 EOF
+# Keep the install and first-boot paths identical. A new all-arch config
+# initially points to the default CPU, even on an arm64 router.
+printf "default_feed='%s'\ndefault_url='%s'\ndefault_sha='%s'\n" \
+	"$FEED_BASE" "$default_url" "$default_sha" >> "$minimal_data/etc/uci-defaults/99-opensocks-enable"
+cat >> "$minimal_data/etc/uci-defaults/99-opensocks-enable" <<'EOF'
+feed="$(uci -q get opensocks.settings.feed_url)"
+url="$(uci -q get opensocks.settings.binary_url)"
+sha="$(uci -q get opensocks.settings.binary_sha256)"
+if [ "${feed%/}" = "$default_feed" ] || [ -z "$feed" ]; then
+	# Never combine a custom URL with a digest for another build.
+	if { [ -z "$url" ] && [ -z "$sha" ]; } ||
+	   { [ "$url" = "$default_url" ] && [ "$sha" = "$default_sha" ]; } ||
+	   { [ "$url" = "$_url" ] && [ -z "$sha" ]; } ||
+	   { [ -z "$url" ] && [ "$sha" = "$_sha" ]; }; then
+		if [ "$url" != "$_url" ] || [ "$sha" != "$_sha" ]; then
+			uci set opensocks.settings.binary_url="$_url" || exit 1
+			uci set opensocks.settings.binary_sha256="$_sha" || exit 1
+			uci commit opensocks || exit 1
+		fi
+	fi
+fi
+EOF
+tail -n +2 "$ROOT/openwrt/opensocks-minimal/files/etc/uci-defaults/99-opensocks-enable" \
+	>> "$minimal_data/etc/uci-defaults/99-opensocks-enable"
 if [ -n "$PUBLIC_KEY" ] && [ -f "$PUBLIC_KEY" ] && [ -n "$key_fingerprint" ]; then
 	mkdir -p "$minimal_data/etc/opkg/keys" "$minimal_data/etc/opensocks/keys"
 	cp "$PUBLIC_KEY" "$minimal_data/etc/opkg/keys/$key_fingerprint"

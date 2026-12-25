@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.20
+
+### OpenWrt startup and LuCI fixes
+
+- Retry signed metadata after an offline boot or a release change. Check the compressed daemon against the trusted SHA-256 before extracting it, even when cached.
+- Preserve custom feeds and matching binary settings on upgrade. Report failed configuration writes and service enablement so first boot can retry.
+- Preserve session 2 and 3 server choices while the server list loads and while editing the session count. Avoid overlapping status and traffic requests and pause polling on hidden tabs.
+- Return a JSON timeout error before the uHTTPd CGI deadline on long operations.
+- Add optional Archer AX23V JP helpers under contrib/ax23v with factory input checks, IPv6-aware port instructions and retryable Japanese LuCI defaults.
+
+Install the updated LuCI package and, for download-on-boot installations, the updated minimal package. The daemon auto-update alone does not replace the launcher or web UI. The release assets are OpenWrt packages and feed files. The AX23V helpers are included in the source archive.
+
 ## 0.2.19
 
 ### End-to-end Shadowsocks probing & watchdog fixes
