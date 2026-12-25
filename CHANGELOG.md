@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.21
+
+### OpenWrt settings, routing and traffic fixes
+
+- Preserve multiline domain and IPv4 CIDR lists. Report UCI write and commit failures before restarting a working connection.
+- Keep edits made while LuCI is saving, preserve the disabled free-server preference for VIP accounts and report malformed settings requests.
+- Respect manual disconnects during queued recovery and keep automatic recovery available after a failed settings restart. Prevent the mobile API from competing with the control API for port 9092.
+- Relearn DNS routes after reconnecting. Match subdomains of user-specified domains, honor IPv4 exclusions for UDP on port 443 and support custom service groups without the default game counter.
+- Ignore outdated domain downloads after settings change and reject oversized lists. Keep traffic responses consistent while service counters update.
+
+Update both the daemon and LuCI to receive all fixes. If the control API uses port 9092, set a different mobile port to keep mobile access enabled.
+
 ## 0.2.20
 
 ### OpenWrt startup and LuCI fixes

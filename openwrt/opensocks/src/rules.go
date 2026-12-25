@@ -39,6 +39,7 @@ type routingRules struct {
 
 var (
 	rulesMu               sync.RWMutex
+	rulesGeneration       uint64
 	defaultRules          routingRules
 	activeRules           routingRules
 	cnDomainHashes        []uint64
@@ -281,29 +282,28 @@ func loadExternalChinaDomains(cfg *settings) ([]uint64, error) {
 	rulesMu.RLock()
 	if externalDomainsCache.url == domainURL && externalDomainsCache.sha256 == expectedHash &&
 		len(externalDomainsCache.hashes) > 0 && time.Since(externalDomainsCache.at) < externalDomainsTTL {
-		cached := externalDomainsCache.hashes
 		rulesMu.RUnlock()
-		return cached, nil
+		return nil, nil // refreshLocalRules already applied this list.
 	}
-	prevHashes := externalDomainsCache.hashes
 	rulesMu.RUnlock()
 
 	u, err := url.Parse(domainURL)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && !isLoopbackHost(u.Hostname())) {
-		return prevHashes, fmt.Errorf("invalid China domain URL %q", domainURL)
+		return nil, fmt.Errorf("invalid China domain URL %q", domainURL)
 	}
 	client := http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Get(domainURL)
 	if err != nil {
-		return prevHashes, fmt.Errorf("China domain download failed: %w", err)
+		return nil, fmt.Errorf("China domain download failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return prevHashes, fmt.Errorf("China domain download failed: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("China domain download failed: HTTP %d", resp.StatusCode)
 	}
 
 	const maxDomainListSize = 16 << 20
-	var reader io.Reader = io.LimitReader(resp.Body, maxDomainListSize)
+	limited := &io.LimitedReader{R: resp.Body, N: maxDomainListSize + 1}
+	var reader io.Reader = limited
 	var sum [sha256.Size]byte
 	hasher := sha256.New()
 	if expectedHash != "" {
@@ -311,63 +311,66 @@ func loadExternalChinaDomains(cfg *settings) ([]uint64, error) {
 	}
 	parsed, err := parseDomainListReader(reader)
 	if err != nil {
-		return prevHashes, fmt.Errorf("China domain parse failed: %w", err)
+		return nil, fmt.Errorf("China domain parse failed: %w", err)
+	}
+	if limited.N == 0 {
+		return nil, fmt.Errorf("China domain list exceeds %d bytes", maxDomainListSize)
 	}
 	if expectedHash != "" {
 		copy(sum[:], hasher.Sum(nil))
 		if fmt.Sprintf("%x", sum) != expectedHash {
-			return prevHashes, fmt.Errorf("China domain signature hash mismatch")
+			return nil, fmt.Errorf("China domain signature hash mismatch")
 		}
 	}
 	if len(parsed) == 0 {
-		return prevHashes, fmt.Errorf("China domain list is empty")
+		return nil, fmt.Errorf("China domain list is empty")
 	}
-	rulesMu.Lock()
-	externalDomainsCache.url = domainURL
-	externalDomainsCache.sha256 = expectedHash
-	externalDomainsCache.at = time.Now()
-	externalDomainsCache.hashes = parsed
-	rulesMu.Unlock()
 	return parsed, nil
 }
 
-func refreshLocalRules(cfg *settings) {
-	if cfg == nil {
-		cfg = readSettings()
-	}
+func refreshLocalRules(cfg *settings) uint64 {
 	merged := defaultRules
 	if override, ok := loadRulesOverride(cfg.RulesFile); ok {
 		merged = mergeRules(merged, override)
 	}
+	// Match changing addresses and subdomains observed after the initial lookup.
+	if include := splitConfigValues(cfg.IncludeDomains); len(include) > 0 {
+		merged.ChinaDomains = append(append([]string(nil), merged.ChinaDomains...), include...)
+	}
 	rulesMu.Lock()
+	defer rulesMu.Unlock()
+	rulesGeneration++
 	var cachedExternal []uint64
 	if externalDomainsCache.url == strings.TrimSpace(cfg.ChinaDomainsURL) &&
 		externalDomainsCache.sha256 == strings.ToLower(strings.TrimSpace(cfg.ChinaDomainsSHA256)) {
 		cachedExternal = externalDomainsCache.hashes
 	}
 	applyRoutingRulesLocked(merged, cachedExternal)
-	rulesMu.Unlock()
+	return rulesGeneration
 }
 
 func refreshRoutingRules(cfg *settings) {
-	if cfg == nil {
-		cfg = readSettings()
-	}
-	merged := defaultRules
-	if override, ok := loadRulesOverride(cfg.RulesFile); ok {
-		merged = mergeRules(merged, override)
-	}
-	var external []uint64
-	if cfg.ChinaDomainsURL != "" {
-		var err error
-		external, err = loadExternalChinaDomains(cfg)
-		if err != nil {
-			logf("warning: %v (using fallback rules)", err)
-		}
+	generation := refreshLocalRules(cfg)
+	go refreshExternalRules(cfg, generation)
+}
+
+func refreshExternalRules(cfg *settings, generation uint64) {
+	external, err := loadExternalChinaDomains(cfg)
+	if err != nil {
+		logf("warning: %v (using fallback rules)", err)
+		return
 	}
 	rulesMu.Lock()
-	applyRoutingRulesLocked(merged, external)
-	rulesMu.Unlock()
+	defer rulesMu.Unlock()
+	// A slow download from a previous connection must not replace newer rules.
+	if rulesGeneration != generation || len(external) == 0 {
+		return
+	}
+	externalDomainsCache.url = strings.TrimSpace(cfg.ChinaDomainsURL)
+	externalDomainsCache.sha256 = strings.ToLower(strings.TrimSpace(cfg.ChinaDomainsSHA256))
+	externalDomainsCache.at = time.Now()
+	externalDomainsCache.hashes = external
+	applyRoutingRulesLocked(activeRules, external)
 }
 
 func currentChinaDomains() []string {

@@ -9,6 +9,7 @@ luci = {
         return reply
     end},
     http = {prepare_content = function() end, content = function() return "" end,
+            getenv = function() return "GET" end,
             write_json = function(data) result = data end}
 }
 dofile("openwrt/luci-app-opensocks/luasrc/controller/opensocks.lua")
@@ -20,4 +21,11 @@ end
 reply = "{}"
 c.action_settings()
 assert(calls[#calls] + calls[#calls-1] <= 55)
+luci.http.getenv = function() return "POST" end
+local previous = #calls
+c.action_settings()
+assert(result.error and #calls == previous, "invalid settings POST fell through to pairing")
+luci.http.content = function() return "{}" end
+c.action_settings()
+assert(#calls == previous+1 and calls[#calls] == 55)
 print("LuCI CGI timeout budget passed")

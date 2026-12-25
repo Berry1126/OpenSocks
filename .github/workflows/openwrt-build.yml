@@ -38,13 +38,14 @@ jobs:
         run: |
           node tests/luci-status.js
           lua5.1 tests/luci-timeout.lua
+          lua5.1 openwrt/luci-app-opensocks/tests/controller_settings_test.lua
           sh tests/launcher.sh
 
       - name: Run Go vet and unit tests
         run: |
           cd openwrt/opensocks/src
           go vet ./...
-          go test ./...
+          go test -race ./...
 
       - name: Build pinned OpenWrt usign
         run: |

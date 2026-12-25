@@ -362,7 +362,6 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, s.ctl.status())
 	case http.MethodPost:
-		wasRunning := s.ctl.engine.isRunning()
 		var in struct {
 			Mode                    string  `json:"mode"`
 			Tun                     *bool   `json:"tun"`
@@ -433,17 +432,9 @@ func (s *server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ExcludeCIDRs != nil {
 			updates["exclude_cidrs"] = *in.ExcludeCIDRs
 		}
-		saveSettings(updates)
-		s.ctl.refreshSettings()
-		if wasRunning {
-			if err := s.ctl.disconnect(); err != nil {
-				writeError(w, err)
-				return
-			}
-			if err := s.ctl.connect(-1); err != nil {
-				writeError(w, err)
-				return
-			}
+		if err := s.ctl.applySettings(updates, false); err != nil {
+			writeError(w, err)
+			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	default:

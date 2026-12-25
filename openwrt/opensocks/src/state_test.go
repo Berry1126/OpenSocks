@@ -231,6 +231,43 @@ func TestDNSRouteExcludesSubdomains(t *testing.T) {
 	}
 }
 
+func TestTrafficResponseIsSnapshot(t *testing.T) {
+	old := trafficState.Data
+	defer func() { trafficState.Data = old }()
+	trafficState.Data = persistedTraffic{Services: map[string]*serviceTraffic{"test": {Up: 17}}}
+	response := trafficStats()
+	trafficState.Data.Services["test"].Up = 42
+	trafficState.Data.Services["added"] = &serviceTraffic{}
+	raw, err := json.Marshal(response["services"])
+	if err != nil || !bytes.Contains(raw, []byte("\"up_bytes\":17")) || bytes.Contains(raw, []byte("added")) {
+		t.Fatalf("traffic response changed after sampling: %s (%v)", raw, err)
+	}
+}
+
+func TestDynamicRoutesFollowTableLifetime(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // isolate nft and ip
+	redirectMu.Lock()
+	defer redirectMu.Unlock()
+	old := dynamicElements
+	defer func() { dynamicElements = old }()
+	dynamicElements = make(map[string]time.Time)
+	const ip = "192.0.2.3"
+	sets := map[string][]string{"domain4": {ip, ip}}
+	rememberDynamicElements("domain4", []string{ip})
+	now := dynamicElements["domain4\x00"+ip]
+	if len(pendingDynamicElements(sets, now)) != 0 {
+		t.Fatal("already installed route submitted again")
+	}
+	if got := pendingDynamicElements(sets, now.Add(dynamicRouteTTL)); len(got["domain4"]) != 1 {
+		t.Fatalf("expired route should be reinstalled exactly once: %v", got)
+	}
+	rememberDynamicElements("domain4", []string{ip})
+	teardownRedirectLocked()
+	if dynamicElements != nil {
+		t.Fatal("deleted table still suppresses DNS updates")
+	}
+}
+
 func TestLatencyCacheKeyIncludesPort(t *testing.T) {
 	if latencyCacheKey("1.2.3.4", 443) == latencyCacheKey("1.2.3.4", 8443) {
 		t.Fatal("latency cache key collided across different ports")
@@ -381,8 +418,9 @@ func TestRulesFileOverrideAndExternalDomains(t *testing.T) {
 	cfg := &settings{
 		RulesFile:       rulesPath,
 		ChinaDomainsURL: srv.URL + "/accelerated-domains.china.conf",
+		IncludeDomains:  "one.example\ntwo.example",
 	}
-	refreshRoutingRules(cfg)
+	refreshExternalRules(cfg, refreshLocalRules(cfg))
 
 	if !chinaRouteForDNSNames([]string{"sub.customcn.example.org"}) {
 		t.Fatal("expected external China domain to match")
@@ -390,6 +428,21 @@ func TestRulesFileOverrideAndExternalDomains(t *testing.T) {
 	groups := serviceGroupsForDNSNames([]string{"edge.svc.example.net"})
 	if len(groups) != 1 || groups[0] != "custom_svc" {
 		t.Fatalf("groups = %v, want [custom_svc]", groups)
+	}
+	if !chinaRouteForDNSNames([]string{"cdn.two.example"}) || chinaRouteForDNSNamesWithExcludes([]string{"cdn.two.example"}, []string{"cdn.two.example"}) {
+		t.Fatal("user domain rules did not apply to observed DNS replies")
+	}
+	cfg.ChinaDomainsSHA256 = strings.Repeat("0", 64)
+	refreshExternalRules(cfg, refreshLocalRules(cfg))
+	if chinaRouteForDNSNames([]string{"sub.customcn.example.org"}) {
+		t.Fatal("reused external domains from a different checksum")
+	}
+	older := &settings{ChinaDomainsURL: srv.URL + "/old"}
+	generation := refreshLocalRules(older)
+	refreshLocalRules(&settings{IncludeDomains: "new.example"})
+	refreshExternalRules(older, generation)
+	if !chinaRouteForDNSNames([]string{"new.example"}) || chinaRouteForDNSNames([]string{"sub.customcn.example.org"}) {
+		t.Fatal("late download overwrote the newer rules")
 	}
 }
 

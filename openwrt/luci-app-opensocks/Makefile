@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-opensocks
-PKG_VERSION:=0.2.20
+PKG_VERSION:=0.2.21
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0-or-later
 

@@ -101,17 +101,7 @@ func runDaemon() {
 			if currentSpeedJob().Running {
 				continue
 			}
-			ctl.refreshSettings()
-			if cur := ctl.currentSettings(); ctl.engine.isRunning() && cur.Mode == "smart" {
-				refreshRoutingRules(&cur)
-				if chinaRoutesStale() {
-					if err := setupRedirect(cur.Mode, ctl.engine.serverAddresses(), ctl.engine.activeSessionCount()); err != nil {
-						logf("periodic China route refresh failed: %v", err)
-					}
-				} else {
-					refreshDomainRoutes()
-				}
-			}
+			ctl.refreshSmartRoutes()
 		}
 	}()
 

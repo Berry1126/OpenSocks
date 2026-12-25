@@ -22,7 +22,9 @@ import (
 // receives only TCP flows selected by this nftables chain. Smart mode uses a
 // compact CIDR list instead of loading a MaxMind database into a large engine.
 
-const dynamicRouteTimeout = "30m"
+const dynamicRouteTTL = 30 * time.Minute
+
+var dynamicRouteTimeout = fmt.Sprintf("%dm", dynamicRouteTTL/time.Minute)
 
 // Initialized from default_rules.json and refreshed dynamically via rules.go.
 var (
@@ -53,8 +55,7 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	serviceIPs := map[string][]string{}
 	var groups []serviceGroup
 	if mode != "global" {
-		refreshLocalRules(cfg)
-		go refreshRoutingRules(cfg)
+		refreshRoutingRules(cfg)
 		groups = currentServiceGroups()
 		var err error
 		cidrs, err = loadChinaRoutes(cfg)
@@ -81,7 +82,11 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	if len(proxyIPs) > 0 {
 		writeIPv4Set(&script, "proxy_servers4", proxyIPs)
 	}
+	honorCounter := "svc_other_china"
 	for _, group := range groups {
+		if group.Name == "honor_of_kings" {
+			honorCounter = "svc_honor_of_kings"
+		}
 		script.WriteString(" counter svc_" + group.Name + "_up {}\n counter svc_" + group.Name + "_down {}\n")
 	}
 	script.WriteString(" counter svc_other_china_up {}\n counter svc_other_china_down {}\n")
@@ -162,12 +167,13 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 	script.WriteString(" }\n")
 	if mode != "global" {
 		script.WriteString(" chain force_china_tcp { type filter hook forward priority filter - 1; policy accept;\n")
+		script.WriteString("  ip daddr @exclude4 return\n")
 		script.WriteString("  iifname \"" + lan + "\" ip daddr @domain4 udp dport 443 counter reject\n")
 		script.WriteString("  iifname \"" + lan + "\" ip daddr @cn4 udp dport 443 counter reject\n }\n")
 	}
 	if mode != "global" {
 		script.WriteString(" chain service_up { type filter hook input priority filter - 3; policy accept;\n")
-		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name svc_honor_of_kings_up return\n")
+		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name " + honorCounter + "_up return\n")
 		for _, group := range groups {
 			script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @svc_" + group.Name + "4 counter name svc_" + group.Name + "_up return\n")
 		}
@@ -175,7 +181,7 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @include4 counter name svc_other_china_up return\n")
 		script.WriteString("  iifname \"" + lan + "\" ct original ip daddr @cn4 counter name svc_other_china_up\n")
 		script.WriteString("}\n chain service_down { type filter hook output priority filter - 3; policy accept;\n")
-		script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name svc_honor_of_kings_down return\n")
+		script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @svc_honor_direct4 counter name " + honorCounter + "_down return\n")
 		for _, group := range groups {
 			script.WriteString("  oifname \"" + lan + "\" ct original ip daddr @svc_" + group.Name + "4 counter name svc_" + group.Name + "_down return\n")
 		}
@@ -200,9 +206,12 @@ func setupRedirect(mode string, proxyServers []string, sessionCount int) error {
 		teardownTPROXYRoute()
 		return fmt.Errorf("nftables setup failed: %w (%s)", err, truncate(string(out), 500))
 	}
-	rememberDynamicElements("domain4", domainIPs)
-	for _, group := range groups {
-		rememberDynamicElements("svc_"+group.Name+"4", serviceIPs[group.Name])
+	if mode != "global" {
+		dynamicElements = make(map[string]time.Time)
+		rememberDynamicElements("domain4", domainIPs)
+		for _, group := range groups {
+			rememberDynamicElements("svc_"+group.Name+"4", serviceIPs[group.Name])
+		}
 	}
 	setIntegrationAppliedCache(true)
 	return nil
@@ -399,40 +408,46 @@ func refreshDomainRoutes() {
 	addDynamicElements(sets)
 }
 
-var dynamicElementState = struct {
-	sync.Mutex
-	seen map[string]time.Time
-}{seen: map[string]time.Time{}}
+// Protected by redirectMu. The cache belongs to one smart-mode table only.
+// A nil map means there are no dynamic nft sets to update.
+var dynamicElements map[string]time.Time
 
 func rememberDynamicElements(set string, values []string) {
-	dynamicElementState.Lock()
-	defer dynamicElementState.Unlock()
 	now := time.Now()
 	for _, value := range values {
-		dynamicElementState.seen[set+"\x00"+value] = now
+		dynamicElements[set+"\x00"+value] = now
 	}
 }
 
-func addDynamicElements(sets map[string][]string) {
-	dynamicElementState.Lock()
-	now := time.Now()
-	// DNS answers can churn indefinitely. Expire bookkeeping as well as nft
-	// elements so the daemon's own map remains bounded on long-lived routers.
-	for key, last := range dynamicElementState.seen {
-		if now.Sub(last) > 2*time.Hour {
-			delete(dynamicElementState.seen, key)
+func pendingDynamicElements(sets map[string][]string, now time.Time) map[string][]string {
+	for key, last := range dynamicElements {
+		if now.Sub(last) >= dynamicRouteTTL {
+			delete(dynamicElements, key)
 		}
 	}
 	pending := map[string][]string{}
 	for set, values := range sets {
+		seen := make(map[string]bool, len(values))
 		for _, value := range values {
-			last := dynamicElementState.seen[set+"\x00"+value]
-			if last.IsZero() || now.Sub(last) > 31*time.Minute {
+			if _, exists := dynamicElements[set+"\x00"+value]; !exists && !seen[value] {
 				pending[set] = append(pending[set], value)
+				seen[value] = true
 			}
 		}
 	}
-	dynamicElementState.Unlock()
+	return pending
+}
+
+func addDynamicElements(sets map[string][]string) {
+	if len(sets) == 0 {
+		return
+	}
+	redirectMu.Lock()
+	defer redirectMu.Unlock()
+	if dynamicElements == nil {
+		return
+	}
+	pending := pendingDynamicElements(sets, time.Now())
 	if len(pending) == 0 {
 		return
 	}
@@ -595,6 +610,7 @@ func teardownRedirect() {
 }
 
 func teardownRedirectLocked() {
+	dynamicElements = nil
 	exec.Command("nft", "delete", "table", "inet", "opensocks").Run()
 	teardownTPROXYRoute()
 	setIntegrationAppliedCache(false)

@@ -74,6 +74,9 @@ func loadTrafficTotals() persistedTraffic {
 		d.Down = d.Total
 	}
 	for _, s := range d.Services {
+		if s == nil {
+			continue
+		}
 		if s.Up+s.Down == 0 && s.Total > 0 {
 			s.Down = s.Total
 		}
@@ -196,7 +199,15 @@ func trafficStats() map[string]any {
 	trafficState.Lock()
 	defer trafficState.Unlock()
 	d := trafficState.Data
-	return map[string]any{"up_bytes": d.Up, "down_bytes": d.Down, "total_bytes": d.Up + d.Down, "up_bps": trafficState.UpRate, "down_bps": trafficState.DownRate, "total_bps": trafficState.UpRate + trafficState.DownRate, "services": d.Services, "updated_at": d.UpdatedAt}
+	// JSON encoding happens after unlock, while the sampler mutates both
+	// the map and the counters it points to.
+	services := make(map[string]serviceTraffic, len(d.Services))
+	for name, counters := range d.Services {
+		if counters != nil {
+			services[name] = *counters
+		}
+	}
+	return map[string]any{"up_bytes": d.Up, "down_bytes": d.Down, "total_bytes": d.Up + d.Down, "up_bps": trafficState.UpRate, "down_bps": trafficState.DownRate, "total_bps": trafficState.UpRate + trafficState.DownRate, "services": services, "updated_at": d.UpdatedAt}
 }
 
 func trafficTotalsSnapshot() (uint64, uint64) {

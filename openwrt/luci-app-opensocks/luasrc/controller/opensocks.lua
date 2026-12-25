@@ -187,7 +187,7 @@ end
 
 function action_settings()
     local req = require_json_body()
-    if req then
+    if type(req) == "table" then
         write_json(daemon_request("POST", "/settings", stringify({
             mode = req.mode,
             tun = req.tun,
@@ -203,7 +203,9 @@ function action_settings()
             exclude_domains = req.exclude_domains,
             include_cidrs = req.include_cidrs,
             exclude_cidrs = req.exclude_cidrs,
-        })))
+        }), 90))
+    elseif http.getenv("REQUEST_METHOD") == "POST" then
+        write_json({ ok = false, error = "Invalid settings request" })
     else
         local half = math.max(1, math.floor(request_budget / 2))
         local data = daemon_request("GET", "/settings", nil, half)

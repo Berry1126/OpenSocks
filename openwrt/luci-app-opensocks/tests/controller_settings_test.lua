@@ -48,7 +48,7 @@ luci = {
 }
 
 dofile("openwrt/luci-app-opensocks/luasrc/controller/opensocks.lua")
-action_settings()
+luci.controller.opensocks.action_settings()
 
 assert(forwarded, "settings payload was not serialized")
 assert(forwarded.mode == "global", "routing mode was not forwarded")

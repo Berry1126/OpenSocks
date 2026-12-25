@@ -72,6 +72,25 @@ vm.runInNewContext(js, {
     slot.change();
     save.onclick();
     assert.equal(posted().slot2_line_id, 0);
+    // A slow reconnect can leave the form editable for several seconds.
+    const domains = field('os-cfg-indomains');
+    domains.value = 'one.example\ntwo.example';
+    domains.input();
+    last('settings').reply({ok:true});
+    await flush();
+    last('status').reply({...state, slot2LineID:0, sessionCount:2});
+    await flush();
+    assert.equal(domains.value, 'one.example\ntwo.example');
+    save.onclick();
+    assert.equal(posted().include_domains, domains.value);
+    last('settings').reply({error:'commit failed'});
+    await flush();
+    last('status').reply({...state, vip:true, freeOnly:true});
+    await flush();
+    assert.equal(domains.value, 'one.example\ntwo.example');
+    assert.equal(field('os-cfg-free').disabled, true);
+    save.onclick();
+    assert.ok(!('free_only' in posted()), 'disabled VIP option must preserve the saved preference');
     // Background/foreground transitions must not create concurrent polls.
     for (let i=0; i<6; i++) { document.hidden = i%2===0; document.visibilitychange(); }
     assert.equal(requests.filter(r => r.url==='/traffic').length, 1);

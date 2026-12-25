@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -125,17 +125,8 @@ func readSettings() *settings {
 	if v := values["api_domain"]; v != "" {
 		s.APIDomain = v
 	}
-	if v := values["control_port"]; v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			s.ControlPort = n
-		}
-	}
 	s.MobileEnabled = valueBool(values["mobile_enabled"], s.MobileEnabled)
-	if v := values["mobile_port"]; v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 65536 && n != s.ControlPort {
-			s.MobilePort = n
-		}
-	}
+	s.configurePorts(values)
 	if v := values["geoip_url"]; v != "" {
 		s.GeoIPURL = v
 	}
@@ -160,6 +151,19 @@ func readSettings() *settings {
 	return s
 }
 
+func (s *settings) configurePorts(values map[string]string) {
+	if n, err := strconv.Atoi(values["control_port"]); err == nil && n > 0 && n < 65536 {
+		s.ControlPort = n
+	}
+	if n, err := strconv.Atoi(values["mobile_port"]); err == nil && n > 0 && n < 65536 && n != s.ControlPort {
+		s.MobilePort = n
+	}
+	// A wildcard bind on the default mobile port would race the local API.
+	if s.MobilePort == s.ControlPort {
+		s.MobileEnabled = false
+	}
+}
+
 // engine settings are read on demand so changes apply without daemon restart.
 func cfgEngineBinary() string { return readSettings().EngineBinary }
 
@@ -169,22 +173,43 @@ func saveToken(token string) {
 	}
 }
 
+var uciWriteMu sync.Mutex
+
 func uciDelete(option string) {
-	exec.Command("uci", "-q", "delete", uciRoot+"."+option).Run()
-	exec.Command("uci", "-q", "commit", "opensocks").Run()
-	invalidateUCICache()
+	if err := saveSettings(map[string]string{option: ""}); err != nil {
+		logf("could not remove legacy UCI option %s: %v", option, err)
+	}
 }
 
 func saveSetting(key, value string) {
-	uciSet(key, value)
+	if err := saveSettings(map[string]string{key: value}); err != nil {
+		logf("could not save %s: %v", key, err)
+	}
 }
 
-func saveSettings(values map[string]string) {
-	for key, value := range values {
-		exec.Command("uci", "-q", "set", uciRoot+"."+key+"="+value).Run()
+func saveSettings(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
 	}
-	exec.Command("uci", "-q", "commit", "opensocks").Run()
+	uciWriteMu.Lock()
+	defer uciWriteMu.Unlock()
+	// Stage each request separately. A failed set must not leave changes
+	// for a later, unrelated commit to pick up.
+	dir, err := os.MkdirTemp("", "opensocks-uci-")
+	if err != nil {
+		return fmt.Errorf("prepare UCI settings: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	for key, value := range values {
+		if err := exec.Command("uci", "-q", "-t", dir, "set", uciRoot+"."+key+"="+value).Run(); err != nil {
+			return fmt.Errorf("set UCI option %s: %w", key, err)
+		}
+	}
+	if err := exec.Command("uci", "-q", "-t", dir, "commit", "opensocks").Run(); err != nil {
+		return fmt.Errorf("commit UCI settings: %w", err)
+	}
 	invalidateUCICache()
+	return nil
 }
 
 func cloneStringMap(src map[string]string) map[string]string {
@@ -214,21 +239,7 @@ func uciSnapshot() map[string]string {
 	if err != nil {
 		return map[string]string{}
 	}
-	values := map[string]string{}
-	prefix := uciRoot + "."
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
-		parts := bytes.SplitN(line, []byte{'='}, 2)
-		if len(parts) != 2 || !bytes.HasPrefix(parts[0], []byte(prefix)) {
-			continue
-		}
-		key := strings.TrimPrefix(string(parts[0]), prefix)
-		value := string(parts[1])
-		if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
-			value = value[1 : len(value)-1]
-			value = strings.ReplaceAll(value, "'\\''", "'")
-		}
-		values[key] = value
-	}
+	values := parseUCISettings(string(out))
 	if hasStat {
 		uciCache.mu.Lock()
 		uciCache.valid = true
@@ -240,24 +251,34 @@ func uciSnapshot() map[string]string {
 	return values
 }
 
-func uciGet(option string) string {
-	out, err := exec.Command("uci", "-q", "get", uciRoot+"."+option).Output()
-	if err != nil {
-		return ""
+// uci show quotes each value, including literal newlines from LuCI textareas.
+// Only a newline outside quotes ends an option. List items are space-separated.
+func parseUCISettings(out string) map[string]string {
+	values := map[string]string{}
+	const prefix = uciRoot + "."
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
 	}
-	return strings.TrimSpace(string(out))
-}
-
-func uciSet(option, value string) {
-	// NOTE: no shell is involved (exec.Command), so values must NOT be
-	// wrapped in quotes — uci would store them literally.
-	exec.Command("uci", "-q", "set", uciRoot+"."+option+"="+value).Run()
-	exec.Command("uci", "-q", "commit", "opensocks").Run()
-	invalidateUCICache()
-}
-
-func uciBool(option string, def bool) bool {
-	return valueBool(uciGet(option), def)
+	var record strings.Builder
+	quoted := false
+	for i := 0; i < len(out); i++ {
+		switch {
+		case out[i] == '\'':
+			quoted = !quoted
+		case !quoted && out[i] == '\\' && i+1 < len(out) && out[i+1] == '\'':
+			i++
+			record.WriteByte('\'')
+		case !quoted && out[i] == '\n':
+			key, value, ok := strings.Cut(record.String(), "=")
+			if ok && strings.HasPrefix(key, prefix) {
+				values[strings.TrimPrefix(key, prefix)] = value
+			}
+			record.Reset()
+		default:
+			record.WriteByte(out[i])
+		}
+	}
+	return values
 }
 
 func valueBool(v string, def bool) bool {

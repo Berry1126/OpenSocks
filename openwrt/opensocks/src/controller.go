@@ -43,17 +43,9 @@ func (c *controller) setupNetwork(mode string) (*setupResult, error) {
 			return nil, fmt.Errorf("speed-test helper install failed: %w (%s)", installErr, truncate(string(out), 500))
 		}
 	}
-	saveSetting("engine_binary", "/usr/bin/ss-redir")
-	saveSetting("tun", "0")
-	saveSetting("mode", mode)
-	saveSetting("auto_connect", "1")
-	c.refreshSettings()
-	if c.engine.isRunning() {
-		if err := c.disconnect(); err != nil {
-			logf("setup disconnect warning: %v", err)
-		}
-	}
-	if err := c.connect(-1); err != nil {
+	if err := c.applySettings(map[string]string{
+		"engine_binary": "/usr/bin/ss-redir", "tun": "0", "mode": mode, "auto_connect": "1",
+	}, true); err != nil {
 		return nil, err
 	}
 	return &setupResult{OK: true, LANDevice: detectLANDevice(), Engine: "ss-redir", Mode: mode, Message: "network integration is active"}, nil
@@ -412,6 +404,42 @@ func (c *controller) pickLine(lines []line, wantID int) (*line, error) {
 func (c *controller) connect(wantID int) error {
 	c.connectMu.Lock()
 	defer c.connectMu.Unlock()
+	return c.connectLocked(wantID)
+}
+
+// A queued recovery must not undo a disconnect while waiting for connectMu.
+func (c *controller) recoverConnection() error {
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if c.isManualDisconnect() || c.engine.isRunning() {
+		return nil
+	}
+	return c.connectLocked(-1)
+}
+
+// Keep saving and restarting together so a concurrent disconnect cannot be
+// lost. An internal restart must leave automatic recovery enabled on failure.
+func (c *controller) applySettings(updates map[string]string, setup bool) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if err := saveSettings(updates); err != nil {
+		return err
+	}
+	if c.engine.isRunning() {
+		c.engine.stop()
+		teardownRedirect()
+	} else if !setup {
+		c.refreshSettings()
+		return nil
+	}
+	c.setManualDisconnect(false)
+	return c.connectLocked(-1)
+}
+
+func (c *controller) connectLocked(wantID int) error {
 	c.refreshSettings()
 	cfg := c.currentSettings()
 	switching := false
@@ -608,8 +636,52 @@ func (c *controller) autoConnect() {
 	if (!cfg.AutoConnect && !cfg.AutoRoute) || !c.loggedIn() {
 		return
 	}
-	if err := c.connect(-1); err != nil {
+	if err := c.recoverConnection(); err != nil {
 		logf("auto-connect failed: %v", err)
+	}
+}
+
+// Serialize table replacement with connect/disconnect. If a switch is
+// already in progress it will set up its own routing table.
+func (c *controller) refreshSmartRoutes() {
+	if !c.connectMu.TryLock() {
+		return
+	}
+	defer c.connectMu.Unlock()
+	c.refreshSettings()
+	cfg := c.currentSettings()
+	if !c.engine.isRunning() || cfg.Mode != "smart" {
+		return
+	}
+	if chinaRoutesStale() {
+		if err := setupRedirect(cfg.Mode, c.engine.serverAddresses(), c.engine.activeSessionCount()); err != nil {
+			logf("periodic China route refresh failed: %v", err)
+		}
+		return
+	}
+	refreshRoutingRules(&cfg)
+	refreshDomainRoutes()
+}
+
+func (c *controller) reconcileRoutes() {
+	if !c.connectMu.TryLock() {
+		return
+	}
+	defer c.connectMu.Unlock()
+	cfg := c.currentSettings()
+	if !cfg.AutoRoute {
+		return
+	}
+	_, applied := networkIntegrationState()
+	if !c.engine.isRunning() {
+		if applied {
+			logf("engine stopped while routing rules were still active; clearing orphaned nftables rules")
+			teardownRedirect()
+		}
+	} else if !applied {
+		if err := setupRedirect(cfg.Mode, c.engine.serverAddresses(), c.engine.activeSessionCount()); err != nil {
+			logf("automatic routing recovery failed: %v", err)
+		}
 	}
 }
 
@@ -643,17 +715,14 @@ func (c *controller) autoRouteWatchdog() {
 			resetHealth()
 			continue
 		}
+		c.reconcileRoutes()
 		if !c.engine.isRunning() {
 			resetHealth()
-			if _, applied := networkIntegrationState(); applied {
-				logf("engine stopped while routing rules were still active; clearing orphaned nftables rules")
-				teardownRedirect()
-			}
 			if c.isManualDisconnect() || time.Now().Before(nextAttempt) {
 				continue
 			}
 			if c.loggedIn() {
-				if err := c.connect(-1); err != nil {
+				if err := c.recoverConnection(); err != nil {
 					logf("automatic connection recovery failed: %v", err)
 					nextAttempt = time.Now().Add(backoff)
 					backoff *= 2
@@ -666,13 +735,6 @@ func (c *controller) autoRouteWatchdog() {
 			}
 			continue
 		}
-		_, applied := networkIntegrationState()
-		if c.engine.isRunning() && !applied {
-			if err := setupRedirect(cfg.Mode, c.engine.serverAddresses(), c.engine.activeSessionCount()); err != nil {
-				logf("automatic routing recovery failed: %v", err)
-			}
-		}
-
 		const minHealthyInboundBytes uint64 = 8 << 10
 		tickCount++
 		if tickCount%3 == 0 {
@@ -713,8 +775,7 @@ func (c *controller) autoRouteWatchdog() {
 }
 
 func (c *controller) restartEngine() {
-	c.refreshSettings()
-	if err := c.connect(-1); err != nil {
+	if err := c.recoverConnection(); err != nil {
 		logf("engine restart failed: %v", err)
 	}
 }
